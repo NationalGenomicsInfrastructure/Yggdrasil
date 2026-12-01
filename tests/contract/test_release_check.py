@@ -44,6 +44,12 @@ STATUS_SUMMARY = "A plan_status change for people who rely on family 1."
 # Words that would claim the check stopped something. It reports only.
 CLAIMS_OF_A_STOP = ("blocked", "prevented", "refused", "cannot be merged")
 
+# What an unreadable note asks of a person, without claiming a change was found.
+UNREADABLE_ADVICE = (
+    "Do not merge this commit into dev or main, tag it, or publish its pages "
+    "until the note is fixed and the check passes."
+)
+
 
 def entry(**values: str | None) -> str:
     """One ``[[change]]`` table of plan_status / 1, as TOML text.
@@ -168,6 +174,26 @@ class ReleaseCheckTestCase(unittest.TestCase):
             code = main([], note=self.note, families=families)
         return code, out.getvalue(), err.getvalue()
 
+    def assert_unreadable(self, *words: str) -> None:
+        """Run the check, and see it fail because the note cannot be read.
+
+        The message names the note and the problem, and says what must not
+        happen to the commit. It does not say that a change was found.
+
+        Args:
+            *words: Words the message must hold, which name the problem.
+        """
+        code, out, err = self.check(BOTH_AT_ONE)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("cannot be read, so the check could not run", err)
+        self.assertIn(str(self.note), err)
+        for word in words:
+            self.assertIn(word, err)
+        self.assertIn(UNREADABLE_ADVICE, err)
+        self.assertNotIn("incompatible", err)
+        self.assertNotIn("would release", err)
+
 
 class TestTheCheck(ReleaseCheckTestCase):
     """What the check answers, for each state of the note."""
@@ -190,6 +216,24 @@ class TestTheCheck(ReleaseCheckTestCase):
         self.assertIn(DOCUMENT_SUMMARY, out)
         self.assertIn(str(self.note), out)
         self.assertIn("Do not merge this commit into dev or main, tag it", out)
+
+    def test_every_held_change_is_reported(self) -> None:
+        """Two changes, both held: the report shows each of them."""
+        self.write(DOCUMENT_ENTRY + STATUS_ENTRY)
+        code, out, _ = self.check(BOTH_AT_ONE)
+        self.assertEqual(code, 1)
+        self.assertIn("records 2 breaking change(s)", out)
+        for kind, summary in (
+            (PLAN_DOCUMENT, DOCUMENT_SUMMARY),
+            (PLAN_STATUS, STATUS_SUMMARY),
+        ):
+            with self.subTest(kind):
+                self.assertIn(
+                    f"- {kind}: incompatible with released family 1; "
+                    "planning writes family 1",
+                    out,
+                )
+                self.assertIn(f"  {summary}", out)
 
     def test_the_same_note_passes_once_planning_writes_another_family(self) -> None:
         """A change no longer counts once planning writes a new family."""
@@ -228,30 +272,36 @@ class TestTheCheck(ReleaseCheckTestCase):
         for name, (text, words) in UNREADABLE.items():
             with self.subTest(name):
                 self.write(text)
-                code, out, err = self.check(BOTH_AT_ONE)
-                self.assertEqual(code, 2)
-                self.assertEqual(out, "")
-                self.assertIn("cannot be read", err)
-                self.assertIn(str(self.note), err)
-                for word in words:
-                    self.assertIn(word, err)
+                self.assert_unreadable(*words)
 
     def test_a_note_that_cannot_be_opened_fails(self) -> None:
-        """A note that exists and cannot be opened as text fails with code 2."""
+        """Something at the note's path that cannot be opened fails with code 2.
+
+        A link whose target is missing is something at the path, unlike an
+        absent note, which passes.
+        """
+        missing = self.note.with_name("missing.toml")
         cases = {
-            "a directory": lambda: self.note.mkdir(),
-            "not UTF-8": lambda: self.note.write_bytes(b'summary = "\xff"\n'),
+            "a directory": (lambda: self.note.mkdir(), ()),
+            "not UTF-8": (lambda: self.note.write_bytes(b'summary = "\xff"\n'), ()),
+            "a link to a missing file": (
+                lambda: self.note.symlink_to(missing),
+                ("a link whose target does not exist",),
+            ),
         }
-        for name, make in cases.items():
+        for name, (make, words) in cases.items():
             with self.subTest(name):
-                if self.note.is_dir():
+                if self.note.is_dir() and not self.note.is_symlink():
                     self.note.rmdir()
+                else:
+                    self.note.unlink(missing_ok=True)
                 make()
-                code, out, err = self.check(BOTH_AT_ONE)
-                self.assertEqual(code, 2)
-                self.assertEqual(out, "")
-                self.assertIn("cannot be opened", err)
-                self.assertIn(str(self.note), err)
+                self.assert_unreadable("cannot be opened", *words)
+
+    def test_a_note_that_is_a_link_is_shown_by_its_own_path(self) -> None:
+        """A message names a linked note by its own path, not its target's."""
+        self.note.symlink_to(ROOT / "tests" / "contract" / "no_such_note.toml")
+        self.assertEqual(display(self.note), str(self.note))
 
     def test_the_output_never_claims_a_stop(self) -> None:
         """No failing report says that anything was stopped."""
@@ -327,7 +377,12 @@ class TestTheWorkflows(unittest.TestCase):
     """The two workflow files, which only GitHub runs."""
 
     def test_the_docs_deploy_job_publishes_from_main_only(self) -> None:
-        """The deploy job holds its two-part condition, in force."""
+        """The deploy job's condition, in force, requires both repository and main.
+
+        The line is compared whole, so a condition that keeps both halves
+        but no longer requires both (``||`` in place of ``&&``, or ``#``
+        before it) fails.
+        """
         lines = job_lines(
             (WORKFLOWS / "docs.yml").read_text(encoding="utf-8"), "deploy"
         )
@@ -340,12 +395,13 @@ class TestTheWorkflows(unittest.TestCase):
             for line in keys
             if _indent(line) == level and line.strip().startswith("if:")
         ]
-        self.assertEqual(len(conditions), 1, conditions)
-        self.assertIn(
-            "github.repository == 'NationalGenomicsInfrastructure/Yggdrasil'",
-            conditions[0],
+        self.assertEqual(
+            conditions,
+            [
+                "if: github.repository == 'NationalGenomicsInfrastructure/Yggdrasil'"
+                " && github.ref == 'refs/heads/main'"
+            ],
         )
-        self.assertIn("github.ref == 'refs/heads/main'", conditions[0])
 
     def test_the_release_check_workflow_runs_the_check_for_its_events(self) -> None:
         """Pull requests into dev and main, and tags, run this module."""

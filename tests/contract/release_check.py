@@ -18,8 +18,9 @@ changes, one ``[[change]]`` table each::
 the released family of that kind the change is incompatible with, an integer
 of at least 1; ``summary`` is a non-empty string. An absent file, or one with
 no ``[[change]]`` table, lists no change. The reader is strict: anything else
-in the file makes the note unreadable, so a mistyped note can never pass as
-an empty one.
+in the file makes the note unreadable, and so does a link at the note's path
+whose target is missing, so a mistyped or misplaced note can never pass as an
+absent or empty one.
 
 **The rule.** A change is *held* while planning still writes its released
 family, that is, while ``CURRENT_FAMILIES[kind] == released_family``. The
@@ -101,20 +102,25 @@ def read_note(path: Path, kinds: Collection[str]) -> tuple[Change, ...]:
         kinds: The document kinds a change may concern.
 
     Returns:
-        tuple[Change, ...]: The changes; none when the file does not exist or
-        has no ``[[change]]`` table.
+        tuple[Change, ...]: The changes; none when nothing is at the path, or
+        the file has no ``[[change]]`` table.
 
     Raises:
-        NoteError: The file exists and is not a note: it cannot be opened, is
-            not valid TOML, has a top-level key other than ``change``, its
-            ``change`` is not an array of tables, or an entry is incomplete,
-            has an unknown key or a value of the wrong kind.
+        NoteError: Something is at the path and is not a note: a link whose
+            target does not exist, or a file that cannot be opened, is not
+            valid TOML, has a top-level key other than ``change``, has a
+            ``change`` that is not an array of tables, or has an entry that
+            is incomplete, has an unknown key or a value of the wrong kind.
     """
     shown = display(path)
     try:
         text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ()
+    except FileNotFoundError as error:
+        if not path.is_symlink():
+            return ()
+        raise NoteError(
+            f"{shown} cannot be opened: it is a link whose target does not exist"
+        ) from error
     except (OSError, UnicodeDecodeError) as error:
         raise NoteError(f"{shown} cannot be opened: {error}") from error
     try:
@@ -266,6 +272,9 @@ def _described(change: Change, families: Mapping[str, int]) -> list[str]:
 def display(path: Path) -> str:
     """Show a path relative to the repository's root when it is inside it.
 
+    Only the directories are resolved. A path that is a link is shown by its
+    own name, not by its target's.
+
     Args:
         path: The path.
 
@@ -273,7 +282,7 @@ def display(path: Path) -> str:
         str: The path, relative to the root where it can be.
     """
     try:
-        return str(path.resolve().relative_to(ROOT))
+        return str((path.parent.resolve() / path.name).relative_to(ROOT))
     except ValueError:
         return str(path)
 
@@ -313,7 +322,9 @@ def main(
     except NoteError as error:
         print(
             "Release check FAILED: the note of unreleased breaking changes "
-            f"cannot be read, so the check could not run.\n{error}",
+            f"cannot be read, so the check could not run.\n{error}\n"
+            "Do not merge this commit into dev or main, tag it, or publish its "
+            "pages until the note is fixed and the check passes.",
             file=sys.stderr,
         )
         return 2
