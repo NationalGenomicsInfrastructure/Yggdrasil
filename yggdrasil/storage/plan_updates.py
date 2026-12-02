@@ -191,24 +191,39 @@ class FinalizationResult:
         message: Human-readable explanation, for logs.
         reason: Why the request was superseded; set exactly when status is
             SUPERSEDED.
+        stored_run_token: The plan's ``run_token`` in the document that holds
+            the completion: the document this call wrote for COMMITTED, the
+            one in which it found the completion for ALREADY_COMMITTED. Set
+            exactly when the result is recorded. It is at least the request's
+            own run token, since a write that would leave the executed token
+            above the run token is refused; when it is above, a newer request
+            was made after the attempt was admitted and is still open.
     """
 
     status: FinalizationStatus
     message: str
     reason: SupersessionReason | None = None
+    stored_run_token: int | None = None
 
     def __post_init__(self) -> None:
-        """Keep reason and status consistent.
+        """Keep reason, stored run token and status consistent.
 
         Raises:
             ValueError: If a SUPERSEDED result has no reason, or any other
-                result has one.
+                result has one; or if a recorded result has no stored run
+                token, or any other result has one.
         """
         if (self.status is FinalizationStatus.SUPERSEDED) != (self.reason is not None):
             raise ValueError(
                 f"A {self.status.value} finalization result "
                 f"{'requires' if self.reason is None else 'cannot carry'} a "
                 "supersession reason"
+            )
+        if self.recorded != (self.stored_run_token is not None):
+            raise ValueError(
+                f"A {self.status.value} finalization result "
+                f"{'requires' if self.stored_run_token is None else 'cannot carry'} "
+                "the plan's stored run_token"
             )
 
     @property
@@ -536,8 +551,8 @@ def check_finalization(
             request,
             f"the plan's tokens are not a valid pair ({'; '.join(tokens.problems)})",
         )
-    executed = tokens.executed
-    assert executed is not None  # a valid pair has both tokens
+    run, executed = tokens.run, tokens.executed
+    assert run is not None and executed is not None  # a valid pair has both
 
     record = doc.get(LAST_FINALIZED_EXECUTION_FIELD)
     if (
@@ -548,6 +563,7 @@ def check_finalization(
         return FinalizationResult(
             status=FinalizationStatus.ALREADY_COMMITTED,
             message=f"{_describe(request)} is already finalized",
+            stored_run_token=run,
         )
     authority = doc.get(EXECUTION_AUTHORITY_FIELD)
     owner = doc.get(EXECUTION_OWNER_FIELD)
@@ -660,7 +676,8 @@ def finalize_execution(
 
     Returns:
         FinalizationResult: COMMITTED, ALREADY_COMMITTED, CONFLICT, SUPERSEDED
-        or INVALID_CONTROL_STATE.
+        or INVALID_CONTROL_STATE. A recorded result carries the plan's
+        ``run_token`` from the document that holds the completion.
 
     Raises:
         PlanStoreError: If the backend fails, or a read returns something
@@ -707,6 +724,9 @@ def finalize_execution(
             ),
         )
 
+    # The write carried run_token over as read, and the pair was judged valid.
+    stored_run_token = token_pair(finalized).run
+    assert stored_run_token is not None
     return _logged(
         logger,
         FinalizationResult(
@@ -715,5 +735,6 @@ def finalize_execution(
                 f"Finalized {_describe(request)} with outcome "
                 f"'{request.outcome.value}'"
             ),
+            stored_run_token=stored_run_token,
         ),
     )
