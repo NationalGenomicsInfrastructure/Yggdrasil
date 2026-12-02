@@ -353,7 +353,12 @@ class VersionScenarios:
                 self.assertIsNone(self.coordinator.pending_finalization(plan_id))
                 # Read once; the result was neither retried nor recorded.
                 self.assertEqual(self.journal, ["read"])
-                (dropped,) = [line for line in logs.output if "Dropping" in line]
+                (dropped,) = [
+                    record
+                    for record in logs.records
+                    if record.getMessage().startswith("Dropping")
+                ]
+                self.assertEqual(dropped.levelno, logging.WARNING)
                 for text in (
                     f"execution '{execution_id}'",
                     f"plan '{plan_id}' is now {shown}, so it is {state}",
@@ -361,7 +366,7 @@ class VersionScenarios:
                     "This coordinator will not retry this finalization.",
                     "The attempt report remains in the event spool",
                 ):
-                    self.assertIn(text, dropped)
+                    self.assertIn(text, dropped.getMessage())
                 self.assertEqual(
                     self.published_report(pending), pending.report.to_dict()
                 )
@@ -407,11 +412,13 @@ class VersionScenarios:
         self.assertEqual(
             stored["last_finalized_execution"]["execution_id"], execution_id
         )
-        (dropped,) = [
-            record.getMessage()
+        (record,) = [
+            record
             for record in logs.records
             if record.getMessage().startswith("Dropping")
         ]
+        self.assertEqual(record.levelno, logging.WARNING)
+        dropped = record.getMessage()
         self.assertIn(f"execution '{execution_id}'", dropped)
         self.assertIn("This coordinator will not retry this finalization.", dropped)
         self.assertNotIn("not recorded", dropped)
