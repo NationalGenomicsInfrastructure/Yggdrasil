@@ -27,13 +27,11 @@ approved, it is superseded without being written into the new generation.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import unittest
 from collections.abc import Callable
 from typing import Any
-from unittest.mock import Mock
 
 from tests.execution_support import (
     COORDINATOR_LOGGER,
@@ -44,7 +42,6 @@ from tests.execution_support import (
     CouchBackend,
     SQLiteBackend,
     chain_plan,
-    run_bounded,
 )
 from yggdrasil.contract.read import UNSUPPORTED_DOCUMENT, eligibility
 from yggdrasil.daemon.plan_execution import (
@@ -61,11 +58,6 @@ from yggdrasil.flow.events.attempt_records import (
 from yggdrasil.storage.errors import PlanStoreError
 from yggdrasil.storage.plan_documents import build_plan_document
 from yggdrasil.storage.plan_updates import SupersessionReason
-from yggdrasil.storage.protocols import PlanChangeSource
-from yggdrasil.watchers.backends.base import RawWatchEvent
-from yggdrasil.watchers.backends.checkpoint_store import InMemoryCheckpointStore
-from yggdrasil.watchers.events import YggdrasilEvent
-from yggdrasil.watchers.plan_watcher import PlanWatcher
 
 # Stands for a field removed from the stored document.
 ABSENT = object()
@@ -136,40 +128,6 @@ class VersionTestCase(ControlTestCase):
         # The family the request was admitted under travels with it.
         self.assertEqual(pending.schema_version, 1)
         return result
-
-    def observe(self, plan_id: str = PLAN_ID) -> list[ExecutionResult]:
-        """Have the daemon's PlanWatcher evaluate the stored plan as a change.
-
-        The watcher hands each event it emits to the coordinator, as the
-        daemon's handler does, and the cycles it starts are awaited.
-
-        Args:
-            plan_id: The plan whose stored document changed.
-
-        Returns:
-            list[ExecutionResult]: How each request the watcher handed over
-            was resolved; empty when it handed none over.
-        """
-        submitted: list[asyncio.Future[ExecutionResult]] = []
-
-        def on_event(event: YggdrasilEvent) -> None:
-            plan_doc_id = event.payload["plan_doc_id"]
-            submitted.append(self.coordinator.submit(plan_doc_id, DAEMON_CLAIM))
-
-        watcher = PlanWatcher(
-            on_event=on_event,
-            plan_store=self.backend.plans,
-            change_source=Mock(spec=PlanChangeSource),
-            checkpoint_store=InMemoryCheckpointStore(),
-            execution_authority_filter="daemon",
-        )
-        change = RawWatchEvent(id=plan_id, doc=self.raw(plan_id), seq=None)
-
-        async def scenario() -> list[ExecutionResult]:
-            await watcher._evaluate_change(change)
-            return [await asyncio.shield(future) for future in submitted]
-
-        return run_bounded(scenario())
 
     def published_report(self, result: ExecutionResult) -> dict[str, Any]:
         """Return the report that result's attempt published to the spool."""
