@@ -1767,10 +1767,12 @@ class ResolvingLineScenarios:
     four things: the result is recorded and no newer request is open; it is
     recorded and a newer request is already open; recording could not be
     confirmed; recording was refused for good. Each has one wording,
-    whatever the ending. A result refused over the plan's tokens is known
-    not to be recorded, and its line says so. No line calls an unconfirmed
-    result unrecorded, and none asks for a new run token because a write was
-    not confirmed. Mixed into one ``ControlTestCase`` per plan-store backend.
+    whatever the ending. A result refused over the plan's tokens has a line
+    that says so; the refused call wrote nothing, but an earlier try may
+    have, so that line says nothing about the document either. No line calls
+    an unconfirmed result unrecorded, and none asks for a new run token
+    because a write was not confirmed. Mixed into one ``ControlTestCase`` per
+    plan-store backend.
     """
 
     def prepare(self, ending, plan_id, *, hold=False):
@@ -1926,9 +1928,11 @@ class ResolvingLineScenarios:
                 self.assertEqual(pending.execution_id, result.report.execution_id)
                 self.assertNotIn("last_finalized_execution", self.stored(plan_id))
 
-    def test_a_result_refused_over_the_tokens_says_it_is_not_recorded(self):
-        # The finalizer refused before writing: here the daemon knows that the
-        # result is not recorded, and the line gives the refusal.
+    def test_a_result_refused_over_the_tokens_says_so(self):
+        # The finalizer refused before writing. The line says that recording
+        # was refused over the tokens and gives the refusal; the refused call
+        # shows nothing about an earlier try, so the line says nothing about
+        # the document.
         self.steps.fail("b", RuntimeError("bad sample sheet"))
         self.save()
         self.update(run_token=5)
@@ -1946,10 +1950,75 @@ class ResolvingLineScenarios:
         self.assertEqual(line.levelno, logging.ERROR)
         self.assertEqual(
             line.getMessage(),
-            f"Plan '{PLAN_ID}' {_describe_attempt(result.report)} finished, but its "
-            f"result could not be recorded ({final.message}); keeping it pending, "
-            "and not executing the plan again until it is recorded or superseded",
+            f"Plan '{PLAN_ID}' {_describe_attempt(result.report)} finished, but "
+            "recording its result was refused over the plan's tokens "
+            f"({final.message}); keeping it pending, and not executing the plan "
+            "again while it is pending",
         )
+
+    def test_a_refusal_after_a_landed_write_does_not_call_the_result_unrecorded(
+        self,
+    ):
+        # The first try writes the result and loses its acknowledgement. Then
+        # another writer breaks the tokens, and the second try is refused,
+        # because the finalizer checks the tokens before it looks for the
+        # result. The document holds the result, so neither the resolving line
+        # nor the line of the next handover, which is refused again without a
+        # write, may say that it does not.
+        self.steps.fail("a", RuntimeError("bad sample sheet"))
+        self.save()
+
+        def write_then_break_the_tokens(request):
+            self.store.inner.finalize_execution(request)
+            self.update(run_token="0")
+            raise RETRYABLE
+
+        self.store.finalize_actions.append((None, write_then_break_the_tokens))
+
+        result, line, messages = self.logged(self.execute)
+
+        self.assert_pending(result, run_token=0)
+        final = result.finalization
+        self.assertEqual(final.status, FinalizationStatus.INVALID_CONTROL_STATE)
+        self.assertEqual(self.store.calls["finalize"], 2)
+        self.assertEqual(line.levelno, logging.ERROR)
+        self.assertEqual(
+            line.getMessage(),
+            f"Plan '{PLAN_ID}' {_describe_attempt(result.report)} finished, but "
+            "recording its result was refused over the plan's tokens "
+            f"({final.message}); keeping it pending, and not executing the plan "
+            "again while it is pending",
+        )
+        execution_id = result.report.execution_id
+        pending = self.coordinator.pending_finalization(PLAN_ID)
+        assert pending is not None, "no pending finalization"
+        self.assertEqual(pending.execution_id, execution_id)
+        stored = self.raw()
+        self.assertEqual(stored["executed_run_token"], 0)
+        self.assertEqual(
+            stored["last_finalized_execution"]["execution_id"], execution_id
+        )
+
+        again, again_line, again_messages = self.logged(self.execute)
+
+        self.assertEqual(
+            again.status, ExecutionStatus.FINALIZATION_PENDING, again.message
+        )
+        self.assertEqual(again_line.levelno, logging.ERROR)
+        self.assertIn(
+            f"has a pending finalization of execution '{execution_id}' (run_token "
+            "0); recording it is refused over the plan's tokens (",
+            again.message,
+        )
+        self.assertTrue(
+            again.message.endswith("; not executing the plan while it is pending"),
+            again.message,
+        )
+        self.assertEqual(self.store.calls["finalize"], 2)
+        self.assertEqual(len(self.engine.contexts), 1)
+        for message in messages + again_messages:
+            for claim in ("not recorded", "could not be recorded", "until it is"):
+                self.assertNotIn(claim, message)
 
     # ----- refused for good -----
 
@@ -2047,7 +2116,15 @@ class ResolvingLineScenarios:
         )
         self.assertEqual(len(self.engine.contexts), 1)
         self.assertEqual(self.store.calls["finalize"], 9)
-        first, repeated, newer, spent, second_newer = (r.message for r in results)
+        # Each line is checked as the coordinator logged it: one ERROR record
+        # per result.
+        lines = []
+        for result in results:
+            records = [r for r in logs.records if r.getMessage() == result.message]
+            self.assertEqual(len(records), 1, result.message)
+            self.assertEqual(records[0].levelno, logging.ERROR, result.message)
+            lines.append(records[0].getMessage())
+        first, repeated, newer, spent, second_newer = lines
 
         # What each line has to say.
         self.assertTrue(first.endswith(NOT_CONFIRMED), first)
@@ -2078,6 +2155,50 @@ class ResolvingLineScenarios:
             for claim in ("not recorded", "could not be recorded", "absent", "missing"):
                 self.assertNotIn(claim, message)
             self.assertNotIn("raise", message.lower())
+
+    def test_a_spent_round_names_the_token_that_had_it(self):
+        # Another writer can lower the tokens. A token below the one whose
+        # round is spent never had a round of its own, so the line names the
+        # token that had it and the token that waits.
+        self.steps.fail("a", RuntimeError("bad sample sheet"))
+        self.save()
+        self.store.fail_finalize(*[RETRYABLE] * 6)
+        first = self.execute()
+        self.update(run_token=2)
+        newer = self.execute()
+        self.assertIn("so run_token 2 waits", newer.message)
+        self.update(run_token=1)
+        del self.journal[:]
+
+        result, line, _ = self.logged(self.execute)
+
+        self.assertEqual(
+            [r.status for r in (first, newer, result)],
+            [ExecutionStatus.FINALIZATION_PENDING] * 3,
+        )
+        execution_id = first.report.execution_id
+        self.assertEqual(line.levelno, logging.ERROR)
+        self.assertEqual(
+            line.getMessage(),
+            f"Plan '{PLAN_ID}' has a pending finalization of execution "
+            f"'{execution_id}' (run_token 0); run_token 2 already had its retry, "
+            "which could not confirm the recording, so run_token 1 waits; only a "
+            "run request newer than run_token 2 retries it again",
+        )
+        # Read once; no finalization call, no attempt.
+        self.assertEqual(self.journal, ["read"])
+        self.assertEqual(len(self.engine.contexts), 1)
+        pending = self.coordinator.pending_finalization(PLAN_ID)
+        assert pending is not None, "no pending finalization"
+        self.assertEqual(pending.execution_id, execution_id)
+
+        # As the line says: run_token 2 retries nothing, run_token 3 does.
+        self.update(run_token=2)
+        self.execute()
+        self.assertEqual(self.journal, ["read", "read"])
+        self.update(run_token=3)
+        self.execute()
+        self.assertEqual(self.journal[2:4], ["read", "finalize:0"])
 
 
 class TestResolvingLineSQLite(ResolvingLineScenarios, ControlTestCase):

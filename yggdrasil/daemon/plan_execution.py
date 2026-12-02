@@ -83,7 +83,9 @@ Finalization retries:
     finalization, and that is established before the plan's guard is
     released. A store error does not show that the write is absent: it may
     have landed and lost its acknowledgement, so whether the plan document
-    holds the result is not known. While it is pending, the plan is never
+    holds the result is not known. Nor does a refusal over the tokens: it
+    shows only that the refused call wrote nothing, and an earlier try may
+    still have written the result. While it is pending, the plan is never
     executed again. Reading the plan alone recognizes a document that is no
     longer of a supported family, which drops the pending result with a
     warning: this coordinator does not retry it, and the attempt's report
@@ -98,13 +100,14 @@ Finalization retries:
     finalization first, with one more bounded cycle, and runs the newer
     request only once the old result is recorded or definitively rejected.
     Each newer run token buys one such cycle: repeated requests, for the
-    pending run token or for one that already had its cycle, change nothing
-    and retry nothing. A restart loses the pending result and nothing else;
-    the plan document then decides. If the write had landed, the request is
-    finished and does not run. If it had not, and that request is still the
-    open one, the plan is eligible and may run again; if a newer run token is
-    open, that request is the one that may run. Realm idempotency remains the
-    protection against repeated side effects.
+    pending run token or for one no newer than the last token that had its
+    cycle, change nothing and retry nothing. A restart loses the pending
+    result and nothing else; the plan document then decides. If the write
+    had landed, the request is finished and does not run. If it had not, and
+    that request is still the open one, the plan is eligible and may run
+    again; if a newer run token is open, that request is the one that may
+    run. Realm idempotency remains the protection against repeated side
+    effects.
 
     The plan is read only when it is handed to the coordinator, and
     PlanWatcher does not hand over a document outside the supported families:
@@ -123,8 +126,10 @@ Resolving line:
     it was refused for good, with the finalizer's reason, and nothing is kept
     pending. Each is worded the same whatever the attempt's ending, and none
     says more about the plan document than the coordinator knows. A result
-    refused over the plan's tokens is known not to be recorded, and its line
-    says so, with the finalizer's refusal.
+    refused over the plan's tokens is kept pending too, and its line says
+    that recording was refused over the tokens, with the finalizer's refusal.
+    The refused call wrote nothing, but an earlier try may have written the
+    result, so that line does not say whether the plan document holds it.
 """
 
 from __future__ import annotations
@@ -285,8 +290,9 @@ class ExecutionStatus(str, Enum):
             tokens: they are not a valid pair, or would not be once the result
             is recorded. A store error does not show that the write is
             absent; it may have landed and lost its acknowledgement. A refusal
-            over the tokens wrote nothing. The result is retained in memory,
-            and the plan is not executed again while it is.
+            over the tokens shows that the refused call wrote nothing, not
+            that an earlier try did. The result is retained in memory, and
+            the plan is not executed again while it is.
         SUPERSEDED: The attempt finished its request but recording it was
             refused for good: the plan was regenerated or deleted, it is no
             longer of the family it was admitted under, its authority
@@ -378,8 +384,8 @@ class _PendingFinalization:
         report: The report of the attempt that finished the request.
         retried_for: The newest run token whose request has already been
             spent on retrying this finalization, if any. Each newer request
-            buys at most one bounded retry cycle, so repeated events for a run
-            token that already had its cycle retry nothing.
+            buys at most one bounded retry cycle, so events for that run
+            token, or for an older one, retry nothing.
     """
 
     request: ExecutionFinalization
@@ -693,14 +699,15 @@ class PlanExecutionCoordinator:
         return plan_doc_id in self._slots
 
     def pending_finalization(self, plan_doc_id: str) -> ExecutionFinalization | None:
-        """Return the plan's retained, unrecorded finalization, if it has one.
+        """Return the plan's pending finalization, if it has one.
 
         Args:
             plan_doc_id: The plan document.
 
         Returns:
-            ExecutionFinalization | None: The finalization kept after its
-            bounded attempts failed; None if there is none.
+            ExecutionFinalization | None: The finalization kept because
+            recording it could not be confirmed, or was refused over the
+            plan's tokens; None if there is none.
         """
         pending = self._pending.get(plan_doc_id)
         return pending.request if pending is not None else None
@@ -1228,8 +1235,10 @@ class PlanExecutionCoordinator:
           Nothing is kept pending.
 
         A refusal over the plan's tokens is FINALIZATION_PENDING too. The
-        finalizer wrote nothing, so its message says that the result could
-        not be recorded, and gives the refusal.
+        message says that recording was refused over the tokens, and gives
+        the finalizer's refusal. The refused call wrote nothing, but an
+        earlier try may have written the result, so the message does not
+        say that the result is absent.
 
         Args:
             plan_doc_id: The plan document.
@@ -1273,16 +1282,17 @@ class PlanExecutionCoordinator:
             self._pending[plan_doc_id] = _PendingFinalization(request, report)
             if final is None:
                 state = "recording its result could not be confirmed"
-                until = "while it is pending"
             else:
-                state = f"its result could not be recorded ({final.message})"
-                until = "until it is recorded or superseded"
+                state = (
+                    "recording its result was refused over the plan's tokens "
+                    f"({final.message})"
+                )
             return ExecutionResult(
                 plan_doc_id,
                 ExecutionStatus.FINALIZATION_PENDING,
                 f"Plan '{plan_doc_id}' {_describe_attempt(report)} finished, but "
                 f"{state}; keeping it pending, and not executing the plan again "
-                f"{until}",
+                "while it is pending",
                 report=report,
                 finalization=final,
             )
@@ -1344,9 +1354,11 @@ class PlanExecutionCoordinator:
         A newer run token in the same generation retries the pending
         finalization first: that newer request is the explicit action that
         pending results wait for, and it buys exactly one bounded retry cycle.
-        Any other request, for the pending run token or for one that already
-        had its cycle, leaves the pending result untouched and retries
-        nothing, however often it is repeated.
+        Any other request, for the pending run token or for one no newer than
+        the last token that had its cycle, leaves the pending result untouched
+        and retries nothing, however often it is repeated. Its line names the
+        token that waits and, when that is not the one that had the cycle,
+        the token that did.
 
         Args:
             plan_doc_id: The plan document.
@@ -1387,8 +1399,8 @@ class PlanExecutionCoordinator:
             and verdict.status is FinalizationStatus.INVALID_CONTROL_STATE
         ):
             raise still_pending(
-                f"recording it is refused ({verdict.message}); not executing the "
-                "plan until it is recorded or superseded"
+                f"recording it is refused over the plan's tokens ({verdict.message}); "
+                "not executing the plan while it is pending"
             )
         if verdict is not None:
             del self._pending[plan_doc_id]
@@ -1405,11 +1417,20 @@ class PlanExecutionCoordinator:
                 "not executing the plan again; a newer run request retries the "
                 "finalization first"
             )
-        if pending.retried_for is not None and requested_token <= pending.retried_for:
+        retried_for = pending.retried_for
+        if retried_for is not None and requested_token == retried_for:
             raise still_pending(
                 f"run_token {requested_token} already had its retry, which could "
                 "not confirm the recording; only a newer run request retries it "
                 "again"
+            )
+        if retried_for is not None and requested_token < retried_for:
+            # The tokens were lowered: the retry was run_token retried_for's.
+            raise still_pending(
+                f"run_token {retried_for} already had its retry, which could not "
+                f"confirm the recording, so run_token {requested_token} waits; "
+                f"only a run request newer than run_token {retried_for} retries "
+                "it again"
             )
 
         self._logger.info(
