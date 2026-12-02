@@ -29,9 +29,11 @@ recorded":
    enums in ``yggdrasil/storage/plan_updates.py``; the type of any exception
    does not, since a step body can raise any exception type itself. A
    request is consumed when an attempt succeeds, when a
-   ``continue_independent`` attempt drains with failures, and when preflight
-   rejects a ``continue_independent`` plan. Any other ending leaves the token
-   untouched, so the plan stays eligible.
+   ``continue_independent`` attempt drains with failures, when a
+   ``fail_fast`` attempt stops at its first step failure, and when preflight
+   rejects the plan under either policy. Any other ending, such as a
+   cancelled attempt or one aborted by an infrastructure failure, leaves the
+   token untouched, so the plan stays eligible.
 4. **Finalization.** A finished request is recorded through the plan store's
    generation-safe finalizer, with a bounded number of attempts.
 
@@ -249,9 +251,9 @@ class ExecutionStatus(str, Enum):
             recorded, consuming the token. The report's outcome says whether it
             succeeded.
         UNFINISHED: The attempt ended without finishing its request, other
-            than by cancellation: a ``fail_fast`` step failure or preflight
-            rejection, or an orchestration failure. Nothing was recorded; the
-            plan stays eligible.
+            than by cancellation: an infrastructure failure aborted it, or the
+            engine did not close or return its report. Nothing was recorded;
+            the plan stays eligible.
         CANCELLED: The attempt was interrupted before it drained: by
             cooperative cancellation, or by a step raising a control-flow
             exception such as its own ``asyncio.CancelledError``. Or it never
@@ -449,9 +451,11 @@ def _log_level(result: ExecutionResult) -> int:
     A finalized request is logged by how its attempt ended. Success is INFO. An
     attempt that drained its dependency graph (COMPLETED) with a failed outcome
     is WARNING: under ``continue_independent`` that is a normal ending, recorded
-    truthfully, not a malfunction. Any other finalized ending, such as a
-    preflight rejection, or one without a report to judge by, stays ERROR.
-    Every other resolution has its level in ``_LOG_LEVELS``.
+    truthfully, not a malfunction. Every other finalized ending is ERROR: a
+    ``fail_fast`` attempt that stopped at its first step failure, before the
+    plan's work was done; a preflight rejection, under either policy; and a
+    result without a report to judge by. Every other resolution has its level
+    in ``_LOG_LEVELS``.
 
     Args:
         result: The request's resolution.

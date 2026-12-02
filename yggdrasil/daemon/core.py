@@ -1182,9 +1182,9 @@ class YggdrasilCore:
         A plan is completed, for this session, once its execution request is
         resolved, or once it turns out to be no longer this session's to
         execute. Every resolution other than a recorded success or such a
-        transfer is an error, including a ``continue_independent`` execution
-        that finished its request with failures, and a result that could not
-        be recorded.
+        transfer is an error, including an execution that finished its
+        request with failures, under either failure policy, and a result that
+        could not be recorded.
 
         Ctrl+C stops the session from starting further plans, queued ones
         included, and asks the plan in flight to stop starting further steps;

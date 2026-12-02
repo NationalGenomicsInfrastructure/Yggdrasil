@@ -218,6 +218,12 @@ class TestFinishesRequest(ConformingBuilders):
                 TerminationReason.PREFLIGHT_REJECTED,
                 CONTINUE_INDEPENDENT_POLICY,
             ),
+            (ExecutionOutcome.FAILED, TerminationReason.FAILED_FAST, FAIL_FAST_POLICY),
+            (
+                ExecutionOutcome.FAILED,
+                TerminationReason.PREFLIGHT_REJECTED,
+                FAIL_FAST_POLICY,
+            ),
         }
         for combination in itertools.product(
             ExecutionOutcome,
@@ -280,6 +286,8 @@ class TestExecutionFinalization(ConformingBuilders):
     def test_finished_requests_can_be_finalized(self):
         cases = {
             "fail_fast success": (make_plan(), SUCCEEDED),
+            "fail_fast failure": (make_plan(), FAILED_FAST),
+            "fail_fast preflight rejection": (make_plan(), PREFLIGHT_REJECTED),
             "continuation success": (continuation_plan(), SUCCEEDED),
             "drained continuation failure": (continuation_plan(), DRAINED_FAILURE),
             "continuation preflight rejection": (
@@ -297,8 +305,8 @@ class TestExecutionFinalization(ConformingBuilders):
 
     def test_unfinished_requests_are_refused(self):
         cases = {
-            "fail_fast failure": (make_plan(), FAILED_FAST),
-            "fail_fast preflight rejection": (make_plan(), PREFLIGHT_REJECTED),
+            "cancelled fail_fast": (make_plan(), CANCELLED),
+            "fail_fast orchestration error": (make_plan(), ORCHESTRATION_ERROR),
             "cancelled continuation": (continuation_plan(), CANCELLED),
             "continuation orchestration error": (
                 continuation_plan(),

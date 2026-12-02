@@ -48,6 +48,7 @@ from yggdrasil.contract.fields import (
     EXECUTION_AUTHORITY_FIELD,
     EXECUTION_ID_FIELD,
     EXECUTION_OWNER_FIELD,
+    FAIL_FAST,
     FAILURE_POLICY_FIELD,
     FINALIZED_AT_FIELD,
     ID_FIELD,
@@ -234,10 +235,13 @@ def finishes_request(
     :class:`ExecutionFinalization` and the execution coordinator. It passes
     the words the enums stand for to
     :func:`yggdrasil.contract.read.finishes_request`, which owns the rule:
-    a successful completion finishes a request under any failure policy, and
-    a ``continue_independent`` attempt finishes one when it drained with
-    failures or was rejected by preflight. Every other ending leaves the
-    request eligible for another attempt.
+    a successful completion finishes a request under any failure policy; a
+    failed attempt finishes one when it drained under
+    ``continue_independent``, when it stopped at its first step failure under
+    ``fail_fast``, and when preflight rejected the plan under either policy.
+    Every other ending leaves the request eligible for another attempt; of
+    those the engine produces, a cancelled attempt and one aborted by an
+    infrastructure failure.
 
     Args:
         outcome: The attempt's overall outcome.
@@ -332,8 +336,9 @@ class ExecutionFinalization:
                 f"finish its request (outcome={self.outcome.value}, "
                 f"termination_reason={self.termination_reason.value}, "
                 f"failure_policy={self.failure_policy!r}); only a successful "
-                "completion, or a drained or preflight-rejected "
-                f"{CONTINUE_INDEPENDENT} attempt, is finalized"
+                f"completion, a drained {CONTINUE_INDEPENDENT} attempt, a "
+                f"{FAIL_FAST} attempt stopped at its first step failure, or a "
+                "preflight rejection under either policy, is finalized"
             )
         mismatched = sorted(
             key

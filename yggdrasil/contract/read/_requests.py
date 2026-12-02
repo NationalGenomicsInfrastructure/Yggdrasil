@@ -28,7 +28,9 @@ from yggdrasil.contract.fields import (
     COUNTS_FIELD,
     EXECUTION_ID_FIELD,
     EXECUTION_OUTCOMES,
+    FAIL_FAST,
     FAILED,
+    FAILED_FAST,
     FAILURE_POLICIES,
     FAILURE_POLICY_FIELD,
     FINALIZATION_IDENTITY_FIELDS,
@@ -54,6 +56,15 @@ from yggdrasil.contract.read._results import FinalizedRecord, RequestState
 
 _RECORD_PATH: _values.Path = (LAST_FINALIZED_EXECUTION_FIELD,)
 
+# How a failed attempt ends when it finishes its request: (termination reason,
+# failure policy). A successful one finishes it under any policy.
+_FINISHING_FAILURES: tuple[tuple[str, str], ...] = (
+    (COMPLETED, CONTINUE_INDEPENDENT),
+    (PREFLIGHT_REJECTED, CONTINUE_INDEPENDENT),
+    (FAILED_FAST, FAIL_FAST),
+    (PREFLIGHT_REJECTED, FAIL_FAST),
+)
+
 
 def finishes_request(
     outcome: object, termination_reason: object, failure_policy: object
@@ -62,16 +73,30 @@ def finishes_request(
 
     A finished request is consumed: its token is recorded as executed, so the
     plan is not eligible again until a newer request raises ``run_token``.
-    Three endings finish one:
+    Five endings finish one, and nothing else does:
 
     - ``succeeded`` and ``completed``, whatever the failure policy says: the
       policy governs only how a failure ends;
     - ``failed`` and ``completed`` (drained) under ``continue_independent``;
-    - ``failed`` and ``preflight_rejected`` under ``continue_independent``.
+    - ``failed`` and ``preflight_rejected`` under ``continue_independent``;
+    - ``failed`` and ``failed_fast`` (stopped at its first step failure) under
+      ``fail_fast``;
+    - ``failed`` and ``preflight_rejected`` under ``fail_fast``.
 
-    Every other ending, and any value that is not one of these words exactly,
-    finishes nothing. A value helper: it checks no document version. Never
-    raises, whatever the arguments hold; no argument is hashed.
+    Every other ending finishes nothing: a cancelled attempt and one that
+    ended with ``orchestration_error``; the two pairings no engine produces,
+    ``failed`` and ``completed`` under ``fail_fast``, and ``failed`` and
+    ``failed_fast`` under ``continue_independent``; a failure under a policy
+    that is unknown, absent or not a string; and any value that is not one of
+    these words, spelled exactly.
+
+    The rule belongs to the plan document's family, yet the helper takes these
+    three values and no family. An attempt report carries no family, and a
+    snapshot's ``schema_version`` is its own kind's. So a caller uses this
+    helper only for a plan whose family it has established from the plan
+    document, and never decides from a report or a snapshot alone. A value
+    helper: it checks no document version. Never raises, whatever the
+    arguments hold; no argument is hashed.
 
     Args:
         outcome: The attempt's recorded outcome.
@@ -83,13 +108,10 @@ def finishes_request(
     """
     if _values.is_word(outcome, SUCCEEDED):
         return _values.is_word(termination_reason, COMPLETED)
-    return (
-        _values.is_word(outcome, FAILED)
-        and _values.is_word(failure_policy, CONTINUE_INDEPENDENT)
-        and (
-            _values.is_word(termination_reason, COMPLETED)
-            or _values.is_word(termination_reason, PREFLIGHT_REJECTED)
-        )
+    return _values.is_word(outcome, FAILED) and any(
+        _values.is_word(termination_reason, reason)
+        and _values.is_word(failure_policy, policy)
+        for reason, policy in _FINISHING_FAILURES
     )
 
 

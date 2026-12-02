@@ -3,7 +3,9 @@
 The check (:mod:`tests.contract.release_check`) is run here on notes written
 to a temporary directory, with the families planning writes passed in. The
 repository's own note is only read, never checked: while it records a change
-the check must fail on that commit, and this suite must still pass there.
+the check must fail on that commit, and this suite must still pass there. One
+test ties that note to the rule it is about, so the note cannot be lost while
+the change of rule is in.
 
 The workflows are read as plain text, because no YAML parser is a declared
 dependency.
@@ -29,8 +31,24 @@ from tests.contract.release_check import (
     read_note,
 )
 from yggdrasil.contract import CURRENT_FAMILIES, PLAN_DOCUMENT, PLAN_STATUS
+from yggdrasil.contract.fields import (
+    FAIL_FAST,
+    FAILED,
+    FAILED_FAST,
+    PREFLIGHT_REJECTED,
+)
+from yggdrasil.contract.read import finishes_request
 
 WORKFLOWS = ROOT / ".github" / "workflows"
+
+# The plan-document family v0.6.0 released, and the two endings its rule did
+# not finish that this code's rule finishes: a failed attempt under fail_fast,
+# stopped at its first step failure or rejected by preflight.
+RELEASED_PLAN_FAMILY = 1
+CHANGED_ENDINGS = (
+    (FAILED, FAILED_FAST, FAIL_FAST),
+    (FAILED, PREFLIGHT_REJECTED, FAIL_FAST),
+)
 
 # Planning writes family 1 of both kinds.
 BOTH_AT_ONE = {PLAN_DOCUMENT: 1, PLAN_STATUS: 1}
@@ -274,29 +292,24 @@ class TestTheCheck(ReleaseCheckTestCase):
                 self.write(text)
                 self.assert_unreadable(*words)
 
-    def test_a_note_that_cannot_be_opened_fails(self) -> None:
-        """Something at the note's path that cannot be opened fails with code 2.
+    def test_a_directory_at_the_note_path_fails(self) -> None:
+        """A directory at the note's path cannot be opened: exit code 2."""
+        self.note.mkdir()
+        self.assert_unreadable("cannot be opened")
 
-        A link whose target is missing is something at the path, unlike an
-        absent note, which passes.
+    def test_a_note_that_is_not_utf8_fails(self) -> None:
+        """A note that is not UTF-8 cannot be opened: exit code 2."""
+        self.note.write_bytes(b'summary = "\xff"\n')
+        self.assert_unreadable("cannot be opened")
+
+    def test_a_link_to_a_missing_file_fails(self) -> None:
+        """A link at the note's path whose target is missing fails with code 2.
+
+        The link is something at the path, unlike an absent note, which
+        passes.
         """
-        missing = self.note.with_name("missing.toml")
-        cases = {
-            "a directory": (lambda: self.note.mkdir(), ()),
-            "not UTF-8": (lambda: self.note.write_bytes(b'summary = "\xff"\n'), ()),
-            "a link to a missing file": (
-                lambda: self.note.symlink_to(missing),
-                ("a link whose target does not exist",),
-            ),
-        }
-        for name, (make, words) in cases.items():
-            with self.subTest(name):
-                if self.note.is_dir() and not self.note.is_symlink():
-                    self.note.rmdir()
-                else:
-                    self.note.unlink(missing_ok=True)
-                make()
-                self.assert_unreadable("cannot be opened", *words)
+        self.note.symlink_to(self.note.with_name("missing.toml"))
+        self.assert_unreadable("cannot be opened", "a link whose target does not exist")
 
     def test_a_note_that_is_a_link_is_shown_by_its_own_path(self) -> None:
         """A message names a linked note by its own path, not its target's."""
@@ -333,6 +346,31 @@ class TestTheRepositorysNote(unittest.TestCase):
             display(NOTE), "tests/contract/unreleased_breaking_changes.toml"
         )
         read_note(NOTE, CURRENT_FAMILIES)
+
+    def test_the_note_records_the_change_of_rule_while_it_is_unreleased(self) -> None:
+        """While the rule finishes a changed ending, the note lists the change.
+
+        Under the rule that v0.6.0 released for plan documents, a first
+        failure and a preflight rejection under ``fail_fast`` finished
+        nothing. While the rule finishes either of them and planning still
+        writes that release's plan-document family, the note must list a
+        ``plan_document`` change against that family: either ending alone
+        changes what the family means. This runs no check, and it asks
+        nothing once planning writes another family.
+        """
+        breaking = [ending for ending in CHANGED_ENDINGS if finishes_request(*ending)]
+        if not breaking or CURRENT_FAMILIES[PLAN_DOCUMENT] != RELEASED_PLAN_FAMILY:
+            self.skipTest("no changed ending finishes under the released family")
+        recorded = {
+            (change.kind, change.released_family)
+            for change in read_note(NOTE, CURRENT_FAMILIES)
+        }
+        self.assertIn(
+            (PLAN_DOCUMENT, RELEASED_PLAN_FAMILY),
+            recorded,
+            f"finishes_request finishes {breaking}, which the released family "
+            f"did not, and {display(NOTE)} does not list the change",
+        )
 
 
 def job_lines(text: str, job: str) -> list[str]:
