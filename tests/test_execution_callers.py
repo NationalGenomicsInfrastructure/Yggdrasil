@@ -19,6 +19,8 @@ test stand-ins. Each test states a guarantee of the callers:
   a ``fail_fast`` failure whether its result is recorded, cannot be
   confirmed or is refused for good, for a result it could not record, and
   for an attempt cancelled without Ctrl+C, after finishing the healthy work;
+  its output for a plan is the coordinator's resolving line, and a run token
+  raised during its attempt is named as open and is not run by the session;
 - run-once Ctrl+C stops between steps, and its timeout neither interrupts a
   running plan nor abandons plans already eligible.
 """
@@ -494,6 +496,24 @@ class TestRunOnceExecution(CallerTestCase):
             )
         )
 
+    def run_once_logged(self, *plans: Plan) -> tuple[int, logging.LogRecord]:
+        """Run run-once for plans that make one attempt; return its exit code and line.
+
+        The line is the coordinator's resolving line, which the session logs
+        through the core's logger: the one line that describes the attempt.
+
+        Args:
+            *plans: The plans the document drafts.
+
+        Returns:
+            tuple[int, logging.LogRecord]: The exit code, and the record of
+            the line that resolved the attempt's request.
+        """
+        with self.assertLogs(CORE_LOGGER, level=logging.DEBUG) as logs:
+            exit_code = self.run_once(*plans)
+        (line,) = [r for r in logs.records if "(outcome=" in r.getMessage()]
+        return exit_code, line
+
     def flag_when_logged(self, text: str) -> threading.Event:
         """An event set once the core logs a message containing text."""
         logged = threading.Event()
@@ -546,9 +566,23 @@ class TestRunOnceExecution(CallerTestCase):
     def test_recorded_fail_fast_failure_exits_nonzero(self):
         self.steps.fail("a", RuntimeError("bad sample sheet"))
 
-        exit_code = self.run_once(chain_plan())
+        exit_code, line = self.run_once_logged(chain_plan())
 
         self.assertEqual(exit_code, 1)
+        self.assertEqual(line.levelno, logging.ERROR)
+        message = line.getMessage()
+        self.assertTrue(
+            message.startswith(f"✗ Plan '{PLAN_ID}' execution finished with failures"),
+            message,
+        )
+        self.assertIn("termination=failed_fast", message)
+        self.assertTrue(
+            message.endswith(
+                "; recorded executed_run_token=0; the plan runs again only on a new "
+                "run request"
+            ),
+            message,
+        )
         self.assertEqual(self.steps.calls, ["a"])
         (finalization,) = self.store.finalizations
         self.assertEqual(finalization.status, FinalizationStatus.COMMITTED)
@@ -564,9 +598,20 @@ class TestRunOnceExecution(CallerTestCase):
         self.steps.fail("a", RuntimeError("bad sample sheet"))
         self.store.fail_finalize(PlanStoreError("permission denied"))
 
-        exit_code = self.run_once(chain_plan())
+        exit_code, line = self.run_once_logged(chain_plan())
 
         self.assertEqual(exit_code, 1)
+        self.assertEqual(line.levelno, logging.ERROR)
+        message = line.getMessage()
+        self.assertIn("termination=failed_fast", message)
+        self.assertTrue(
+            message.endswith(
+                "finished, but recording its result could not be confirmed; keeping "
+                "it pending, and not executing the plan again while it is pending"
+            ),
+            message,
+        )
+        self.assertNotIn("not recorded", message)
         self.assertEqual(self.steps.calls, ["a"])
         self.assertEqual(self.store.calls["finalize"], 1)
         pending = self.core.plan_executions.pending_finalization(PLAN_ID)
@@ -591,15 +636,61 @@ class TestRunOnceExecution(CallerTestCase):
 
         self.steps.behaviors["a"] = plan_again_then_fail
 
-        exit_code = self.run_once(chain_plan())
+        exit_code, line = self.run_once_logged(chain_plan())
 
         self.assertEqual(exit_code, 1)
+        self.assertEqual(line.levelno, logging.WARNING)
+        message = line.getMessage()
+        self.assertIn("termination=failed_fast", message)
+        self.assertIn(
+            "finished, but recording its result was refused for good: ", message
+        )
+        self.assertIn("the plan's generation is now", message)
+        self.assertTrue(message.endswith("; nothing is kept pending"), message)
         self.assertEqual(self.steps.calls, ["a"])
         (refusal,) = self.store.finalizations
         self.assertEqual(refusal.status, FinalizationStatus.SUPERSEDED)
         self.assertEqual(refusal.reason, SupersessionReason.GENERATION_CHANGED)
         self.assertIsNone(self.core.plan_executions.pending_finalization(PLAN_ID))
         self.assert_unconsumed_draft(PLAN_ID)
+
+    def test_a_newer_request_raised_during_the_attempt_is_open_and_not_run(self):
+        # The run token is raised while the session's attempt runs, and the
+        # attempt fails. The failure is recorded behind the newer request,
+        # which stays open: the session has completed the plan, and does not
+        # run it. The line says the newer request is open, not that it runs.
+        def raise_the_token_then_fail(ctx):
+            doc = self.stored()
+            doc["run_token"] = 1
+            self.internal.put_document(
+                "plans", PLAN_ID, doc, bump_plan_seq=True, expected_rev=doc["_rev"]
+            )
+            raise RuntimeError("bad sample sheet")
+
+        self.steps.behaviors["a"] = raise_the_token_then_fail
+
+        exit_code, line = self.run_once_logged(chain_plan())
+
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(line.levelno, logging.ERROR)
+        message = line.getMessage()
+        self.assertIn("termination=failed_fast", message)
+        self.assertTrue(
+            message.endswith(
+                "; recorded executed_run_token=0; run_token 1 is already requested "
+                "and still open"
+            ),
+            message,
+        )
+        self.assertEqual(len(self.engine.contexts), 1)
+        self.assertEqual(self.steps.calls, ["a"])
+        stored = self.stored()
+        self.assertEqual((stored["run_token"], stored["executed_run_token"]), (1, 0))
+        self.assertEqual(
+            stored["last_finalized_execution"]["execution_id"],
+            self.engine.contexts[0].execution_id,
+        )
+        self.assertTrue(is_eligible(stored))
 
     def test_interrupt_stops_between_steps_and_leaves_the_plan_eligible(self):
         gate = self.steps.block("a")

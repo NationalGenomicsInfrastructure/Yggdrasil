@@ -25,7 +25,12 @@ and would fail if that guarantee were removed:
 - finalization is retried within its bound, never re-executes the plan, and a
   result it cannot record is kept and settled before the plan runs again, with
   one more bounded retry cycle per newer run request; after a restart, which
-  is a new coordinator over the same store, the plan document alone decides.
+  is a new coordinator over the same store, the plan document alone decides;
+- the line that resolves a finished request says which of four things is
+  known about its result, worded the same for every ending: recorded with no
+  newer request open, recorded with a newer request already open, recording
+  not confirmed, or recording refused for good; no line calls an unconfirmed
+  result unrecorded, and none asks for a new run token because of it.
 """
 
 from __future__ import annotations
@@ -33,8 +38,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import threading
 import unittest
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -71,6 +79,7 @@ from yggdrasil.daemon.plan_execution import (
     ExecutionResult,
     ExecutionStatus,
     PlanExecutionCoordinator,
+    _describe_attempt,
     _log_level,
 )
 from yggdrasil.flow.attempt import AttemptContext
@@ -1668,6 +1677,417 @@ class TestSummaryLogLevel(ExecutionTestCase):
                     PLAN_ID, ExecutionStatus.FINALIZED, "finalized", report=report
                 )
                 self.assertEqual(_log_level(result), logging.ERROR)
+
+
+@dataclass(frozen=True)
+class Ending:
+    """How the tests of the resolving line produce one ending of an attempt.
+
+    Attributes:
+        plan: Builds the plan, given its ID.
+        failing: The step that fails, if one does.
+        held: The step that can be held at a gate before it acts; None for an
+            ending that runs no step, whose first finalization call is held
+            instead.
+        reason: How the attempt ends.
+        succeeds: Whether the attempt succeeds.
+        level: The level of the line that resolves it once it is recorded.
+    """
+
+    plan: Callable[[str], Plan]
+    failing: str | None
+    held: str | None
+    reason: TerminationReason
+    succeeds: bool
+    level: int
+
+
+# Every ending that finishes its request.
+ENDINGS = {
+    "a success": Ending(
+        lambda plan_id: chain_plan(FAIL_FAST, plan_id=plan_id),
+        None,
+        "a",
+        TerminationReason.COMPLETED,
+        True,
+        logging.INFO,
+    ),
+    "a drained failure": Ending(
+        lambda plan_id: lanes_plan(CONTINUE, plan_id=plan_id),
+        "lane1_demux",
+        "lane2_demux",
+        TerminationReason.COMPLETED,
+        False,
+        logging.WARNING,
+    ),
+    "a first failure": Ending(
+        lambda plan_id: chain_plan(FAIL_FAST, plan_id=plan_id),
+        "a",
+        "a",
+        TerminationReason.FAILED_FAST,
+        False,
+        logging.ERROR,
+    ),
+    "a preflight rejection": Ending(
+        lambda plan_id: cyclic_plan(FAIL_FAST, plan_id=plan_id),
+        None,
+        None,
+        TerminationReason.PREFLIGHT_REJECTED,
+        False,
+        logging.ERROR,
+    ),
+}
+
+# Every run token a line names, executed or requested.
+TOKENS = re.compile(r"run_token[ =](-?\d+)")
+
+# The resolving line's words once recording could not be confirmed.
+NOT_CONFIRMED = (
+    "finished, but recording its result could not be confirmed; keeping it "
+    "pending, and not executing the plan again while it is pending"
+)
+
+
+def acting(gate: Gate | None, fails: bool) -> Callable[[StepContext], None]:
+    """A step behavior: wait at gate, if given, then fail if fails."""
+
+    def act(ctx: StepContext) -> None:
+        if gate is not None:
+            gate.pass_through()
+        if fails:
+            raise RuntimeError(f"step {ctx.step_id} found a bad input")
+
+    return act
+
+
+class ResolvingLineScenarios:
+    """The line that resolves a finished request says what is known of its result.
+
+    After an attempt that finished its request, the coordinator knows one of
+    four things: the result is recorded and no newer request is open; it is
+    recorded and a newer request is already open; recording could not be
+    confirmed; recording was refused for good. Each has one wording,
+    whatever the ending. A result refused over the plan's tokens is known
+    not to be recorded, and its line says so. No line calls an unconfirmed
+    result unrecorded, and none asks for a new run token because a write was
+    not confirmed. Mixed into one ``ControlTestCase`` per plan-store backend.
+    """
+
+    def prepare(self, ending, plan_id, *, hold=False):
+        """Save a plan that ends as ending; with hold, return a gate holding it.
+
+        The gate holds a step before it acts or, for an ending that runs no
+        step, the first finalization call before it reaches the store.
+
+        Args:
+            ending: The Ending to produce.
+            plan_id: The plan's ID.
+            hold: Whether to hold the attempt at a gate.
+
+        Returns:
+            Gate | None: The gate, with hold; None otherwise.
+        """
+        self.steps.behaviors.clear()
+        self.save(ending.plan(plan_id))
+        gate = Gate() if hold else None
+        for step_id in {ending.failing, ending.held} - {None}:
+            waits = gate if step_id == ending.held else None
+            self.steps.behaviors[step_id] = acting(waits, step_id == ending.failing)
+        if hold and ending.held is None:
+            gate = self.store.pause_finalize()
+        return gate
+
+    def logged(self, run):
+        """Run run under the coordinator's logger.
+
+        Returns:
+            tuple[ExecutionResult, logging.LogRecord, list[str]]: run's result,
+            the record of the line that resolved it, and every message logged.
+        """
+        with self.assertLogs(COORDINATOR_LOGGER, level=logging.DEBUG) as logs:
+            result = run()
+        (line,) = [r for r in logs.records if r.getMessage() == result.message]
+        return result, line, [r.getMessage() for r in logs.records]
+
+    # ----- recorded -----
+
+    def test_a_result_recorded_for_the_open_request_says_so(self):
+        for index, (name, ending) in enumerate(ENDINGS.items()):
+            plan_id = f"{PLAN_ID}_{index}"
+            with self.subTest(name):
+                self.prepare(ending, plan_id)
+
+                result, line, _ = self.logged(
+                    lambda plan_id=plan_id: self.execute(plan_id)
+                )
+
+                self.assertEqual(
+                    result.status, ExecutionStatus.FINALIZED, result.message
+                )
+                report = result.report
+                self.assertEqual(report.termination_reason, ending.reason)
+                self.assertEqual(line.levelno, ending.level)
+                message = line.getMessage()
+                self.assertIn(
+                    f"execution '{report.execution_id}' (outcome={report.outcome.value}, "
+                    f"termination={ending.reason.value}, ",
+                    message,
+                )
+                self.assertIn("; recorded executed_run_token=0", message)
+                self.assertEqual(TOKENS.findall(message), ["0"])
+                self.assertEqual(
+                    message.endswith("; the plan runs again only on a new run request"),
+                    not ending.succeeds,
+                )
+                self.assertNotIn("already requested", message)
+                self.assertEqual(result.finalization.stored_run_token, 0)
+
+    def test_a_result_recorded_behind_a_newer_request_names_it_as_open(self):
+        # The run token is raised after the attempt was admitted and before
+        # its result is recorded. The older request's result is recorded
+        # behind it, and the line names the newer one as already open: it
+        # asks for nothing, and does not say that the newer one runs.
+        for index, (name, ending) in enumerate(ENDINGS.items()):
+            plan_id = f"{PLAN_ID}_{index}"
+            with self.subTest(name):
+                gate = self.prepare(ending, plan_id, hold=True)
+
+                async def scenario(plan_id=plan_id, gate=gate):
+                    running = self.coordinator.submit(plan_id, DAEMON_CLAIM)
+                    await gate.reached()
+                    await asyncio.to_thread(self.request_rerun, plan_id)
+                    gate.release()
+                    return await running
+
+                result, line, _ = self.logged(
+                    lambda scenario=scenario: run_bounded(scenario())
+                )
+
+                self.assertEqual(
+                    result.status, ExecutionStatus.FINALIZED, result.message
+                )
+                self.assertEqual(result.report.termination_reason, ending.reason)
+                self.assertEqual(result.succeeded, ending.succeeds)
+                self.assertEqual(line.levelno, ending.level)
+                message = line.getMessage()
+                self.assertTrue(message.startswith("✓ " if ending.succeeds else "✗ "))
+                self.assertTrue(
+                    message.endswith(
+                        "; recorded executed_run_token=0; run_token 1 is already "
+                        "requested and still open"
+                    ),
+                    message,
+                )
+                self.assertNotIn("new run request", message)
+                self.assertEqual(TOKENS.findall(message), ["0", "1"])
+                self.assertEqual(result.finalization.stored_run_token, 1)
+                stored = self.stored(plan_id)
+                self.assertEqual(
+                    (stored["run_token"], stored["executed_run_token"]), (1, 0)
+                )
+                self.assertTrue(is_eligible(stored))
+
+    # ----- kept pending -----
+
+    def test_a_result_whose_recording_is_not_confirmed_says_so(self):
+        # A store error on the last try does not show that the write is
+        # absent, so the line says only that recording was not confirmed.
+        failures = {
+            "three retryable errors": (RETRYABLE, RETRYABLE, RETRYABLE),
+            "a non-retryable error": (PlanStoreError("permission denied"),),
+        }
+        cases = [
+            (name, ending, failure, errors)
+            for name, ending in ENDINGS.items()
+            for failure, errors in failures.items()
+        ]
+        for index, (name, ending, failure, errors) in enumerate(cases):
+            plan_id = f"{PLAN_ID}_{index}"
+            with self.subTest(ending=name, failure=failure):
+                self.prepare(ending, plan_id)
+                self.store.fail_finalize(*errors, plan_id=plan_id)
+
+                result, line, _ = self.logged(
+                    lambda plan_id=plan_id: self.execute(plan_id)
+                )
+
+                self.assertEqual(
+                    result.status, ExecutionStatus.FINALIZATION_PENDING, result.message
+                )
+                self.assertEqual(result.report.termination_reason, ending.reason)
+                self.assertIsNone(result.finalization)
+                self.assertEqual(line.levelno, logging.ERROR)
+                message = line.getMessage()
+                self.assertTrue(message.endswith(NOT_CONFIRMED), message)
+                self.assertNotIn("could not be recorded", message)
+                self.assertNotIn("not recorded", message)
+                pending = self.coordinator.pending_finalization(plan_id)
+                assert pending is not None, "no pending finalization"
+                self.assertEqual(pending.execution_id, result.report.execution_id)
+                self.assertNotIn("last_finalized_execution", self.stored(plan_id))
+
+    def test_a_result_refused_over_the_tokens_says_it_is_not_recorded(self):
+        # The finalizer refused before writing: here the daemon knows that the
+        # result is not recorded, and the line gives the refusal.
+        self.steps.fail("b", RuntimeError("bad sample sheet"))
+        self.save()
+        self.update(run_token=5)
+
+        result, line, _ = self.logged(
+            lambda: self.finish_after(lambda: self.update(run_token=4))
+        )
+
+        self.assert_pending(result, run_token=5)
+        self.assertEqual(
+            result.report.termination_reason, TerminationReason.FAILED_FAST
+        )
+        final = result.finalization
+        self.assertEqual(final.status, FinalizationStatus.INVALID_CONTROL_STATE)
+        self.assertEqual(line.levelno, logging.ERROR)
+        self.assertEqual(
+            line.getMessage(),
+            f"Plan '{PLAN_ID}' {_describe_attempt(result.report)} finished, but its "
+            f"result could not be recorded ({final.message}); keeping it pending, "
+            "and not executing the plan again until it is recorded or superseded",
+        )
+
+    # ----- refused for good -----
+
+    def test_a_result_refused_for_good_says_so_and_keeps_nothing_pending(self):
+        def plan_again(plan_id):
+            regenerated = make_plan(
+                spec("a", sample="regenerated"), spec("b", "a"), plan_id=plan_id
+            )
+            self.backend.plans.save_plan(
+                regenerated, REALM, dict(SCOPE), auto_run=False
+            )
+
+        def delete(plan_id):
+            self.backend.plans.delete_plan(plan_id)
+
+        cases = {
+            "planned again": (
+                plan_again,
+                SupersessionReason.GENERATION_CHANGED,
+                "the plan's generation is now",
+            ),
+            "deleted": (
+                delete,
+                SupersessionReason.PLAN_MISSING,
+                "the plan no longer exists",
+            ),
+        }
+        for index, (case, (change, reason, detail)) in enumerate(cases.items()):
+            plan_id = f"{PLAN_ID}_{index}"
+            with self.subTest(case):
+                planned = self.save(chain_plan(FAIL_FAST, plan_id=plan_id))
+
+                def change_then_fail(ctx, change=change, plan_id=plan_id):
+                    change(plan_id)
+                    raise RuntimeError("bad sample sheet")
+
+                self.steps.behaviors["a"] = change_then_fail
+                finalizations = self.store.calls["finalize"]
+
+                result, line, _ = self.logged(
+                    lambda plan_id=plan_id: self.execute(plan_id)
+                )
+
+                self.assertEqual(
+                    result.status, ExecutionStatus.SUPERSEDED, result.message
+                )
+                self.assertEqual(
+                    result.report.termination_reason, TerminationReason.FAILED_FAST
+                )
+                self.assertEqual(result.finalization.reason, reason)
+                self.assertEqual(line.levelno, logging.WARNING)
+                message = line.getMessage()
+                self.assertIn(
+                    "finished, but recording its result was refused for good: "
+                    f"{result.finalization.message}; nothing is kept pending",
+                    message,
+                )
+                self.assertIn(
+                    f"(generation '{planned['plan_generation']}', run_token 0)", message
+                )
+                self.assertIn(detail, message)
+                for promise in ("later", "retry", "runs again"):
+                    self.assertNotIn(promise, message.lower())
+                self.assertIsNone(self.coordinator.pending_finalization(plan_id))
+                self.assertEqual(self.store.calls["finalize"], finalizations + 1)
+
+    # ----- what no line says -----
+
+    def test_no_line_says_more_than_is_known_while_a_result_is_pending(self):
+        # Every situation in which a result stays unconfirmed: kept pending
+        # after three tries; the same token handed over again; a newer token
+        # whose round of tries cannot confirm it either; that token again,
+        # its round spent; a second newer token, whose round cannot confirm
+        # it either.
+        self.steps.fail("a", RuntimeError("bad sample sheet"))
+        self.save()
+        self.store.fail_finalize(*[RETRYABLE] * 9)
+
+        def situations():
+            first = self.execute()
+            repeated = self.execute()
+            self.request_rerun()
+            newer = self.execute()
+            spent = self.execute()
+            self.request_rerun()
+            second_newer = self.execute()
+            return first, repeated, newer, spent, second_newer
+
+        with self.assertLogs(COORDINATOR_LOGGER, level=logging.DEBUG) as logs:
+            results = situations()
+
+        self.assertEqual(
+            [result.status for result in results],
+            [ExecutionStatus.FINALIZATION_PENDING] * 5,
+        )
+        self.assertEqual(len(self.engine.contexts), 1)
+        self.assertEqual(self.store.calls["finalize"], 9)
+        first, repeated, newer, spent, second_newer = (r.message for r in results)
+
+        # What each line has to say.
+        self.assertTrue(first.endswith(NOT_CONFIRMED), first)
+        self.assertIn("a newer run request retries the finalization first", repeated)
+        self.assertIn(
+            "; recording it could not be confirmed on retry, so run_token 1 waits",
+            newer,
+        )
+        self.assertIn(
+            "; run_token 1 already had its retry, which could not confirm the "
+            "recording",
+            spent,
+        )
+        self.assertIn(
+            "; recording it could not be confirmed on retry, so run_token 2 waits",
+            second_newer,
+        )
+
+        # What people search for.
+        for still_pending in (repeated, newer, spent, second_newer):
+            self.assertIn("pending finalization", still_pending)
+            self.assertNotIn("which failed", still_pending)
+            self.assertNotIn("failed again", still_pending)
+
+        # What no line may say, at any level.
+        messages = [record.getMessage() for record in logs.records]
+        for message in messages:
+            for claim in ("not recorded", "could not be recorded", "absent", "missing"):
+                self.assertNotIn(claim, message)
+            self.assertNotIn("raise", message.lower())
+
+
+class TestResolvingLineSQLite(ResolvingLineScenarios, ControlTestCase):
+    """The resolving line, against the SQLite plan store."""
+
+
+class TestResolvingLineCouch(ResolvingLineScenarios, ControlTestCase):
+    """The resolving line, against the CouchDB plan store."""
+
+    backend_type = CouchBackend
 
 
 class TestAttemptReporting(ExecutionTestCase):

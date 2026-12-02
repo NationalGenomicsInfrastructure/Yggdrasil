@@ -11,7 +11,8 @@ The family is checked first, on every read a cycle decides from: before a
 pending result is settled and before admission. A document whose
 ``schema_version`` is absent, invalid or names an unsupported family is not
 executed (UNSUPPORTED_DOCUMENT), and a pending result for it is dropped with a
-warning, never recorded or retried. The family is captured at admission, and
+warning: the coordinator does not retry it, and says nothing of whether an
+unconfirmed write had landed. The family is captured at admission, and
 the finalizer writes only into a document still of that family. A supported
 document without a generation is refused, and nothing gives it one. Every
 refusal leaves the stored document as it was, and other plans in the same
@@ -357,8 +358,8 @@ class VersionScenarios:
                     f"execution '{execution_id}'",
                     f"plan '{plan_id}' is now {shown}, so it is {state}",
                     SUPPORTED,
-                    "not recorded and is not retried",
-                    "report remains in the event spool",
+                    "This coordinator will not retry this finalization.",
+                    "The attempt report remains in the event spool",
                 ):
                     self.assertIn(text, dropped)
                 self.assertEqual(
@@ -374,6 +375,47 @@ class VersionScenarios:
                 self.assertEqual(repeated.status, ExecutionStatus.UNSUPPORTED_DOCUMENT)
                 self.assertFalse(any("Dropping" in line for line in again.output))
         self.assert_a_valid_plan_still_runs()
+
+    def test_a_pending_result_whose_write_landed_is_dropped_without_a_write(self):
+        # The write lands and its acknowledgement is lost, so the result is
+        # kept pending; then another writer moves the plan out of the family.
+        # The document holds the result, and the warning that drops it must
+        # not say otherwise.
+        self.save()
+        self.store.commit_then_fail_finalize(PlanStoreError("permission denied"))
+        pending = self.execute()
+        self.assertEqual(
+            pending.status, ExecutionStatus.FINALIZATION_PENDING, pending.message
+        )
+        execution_id = pending.report.execution_id
+        self.remark(PLAN_ID, 2)
+        del self.journal[:]
+
+        with (
+            self.nothing_changes(PLAN_ID),
+            self.assertLogs(COORDINATOR_LOGGER, level=logging.WARNING) as logs,
+        ):
+            result = self.execute()
+
+        self.assertEqual(
+            result.status, ExecutionStatus.UNSUPPORTED_DOCUMENT, result.message
+        )
+        self.assertIsNone(self.coordinator.pending_finalization(PLAN_ID))
+        self.assertEqual(self.journal, ["read"])
+        stored = self.stored()
+        self.assertEqual(stored["executed_run_token"], 0)
+        self.assertEqual(
+            stored["last_finalized_execution"]["execution_id"], execution_id
+        )
+        (dropped,) = [
+            record.getMessage()
+            for record in logs.records
+            if record.getMessage().startswith("Dropping")
+        ]
+        self.assertIn(f"execution '{execution_id}'", dropped)
+        self.assertIn("This coordinator will not retry this finalization.", dropped)
+        self.assertNotIn("not recorded", dropped)
+        self.assertNotIn("never recorded", dropped)
 
     def test_nothing_is_admitted_when_the_plan_leaves_the_family_while_settling(
         self,
