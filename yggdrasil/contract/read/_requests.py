@@ -69,11 +69,16 @@ _FINISHING_FAILURES: tuple[tuple[str, str], ...] = (
 def finishes_request(
     outcome: object, termination_reason: object, failure_policy: object
 ) -> bool:
-    """Return whether an attempt that ended this way finished its request.
+    """Return whether an attempt that ended this way finishes its request.
 
-    A finished request is consumed: its token is recorded as executed, so the
-    plan is not eligible again until a newer request raises ``run_token``.
-    Five endings finish one, and nothing else does:
+    The answer is the rule for an ending, not a verdict on a document. An
+    ending that finishes its request qualifies to be recorded as finishing the
+    request the attempt ran for: ``executed_run_token`` becomes that request's
+    ``run_token``, and ``last_finalized_execution`` holds the result. Whether
+    it was recorded, and whether a newer request is open, only the stored plan
+    document shows: a write can fail, be refused, or land and lose its
+    acknowledgement, and ``run_token`` can be raised while the attempt runs.
+    Five endings finish a request, and nothing else does:
 
     - ``succeeded`` and ``completed``, whatever the failure policy says: the
       policy governs only how a failure ends;
@@ -104,7 +109,8 @@ def finishes_request(
         failure_policy: The failure policy the attempt ran under.
 
     Returns:
-        bool: True if the request is finished.
+        bool: True if the ending qualifies to be recorded as finishing the
+        request; it says nothing of whether it was recorded.
     """
     if _values.is_word(outcome, SUCCEEDED):
         return _values.is_word(termination_reason, COMPLETED)

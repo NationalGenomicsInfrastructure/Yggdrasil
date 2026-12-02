@@ -229,7 +229,7 @@ def finishes_request(
     termination_reason: TerminationReason,
     failure_policy: str,
 ) -> bool:
-    """Whether an attempt that ended this way finished its execution request.
+    """Whether an attempt that ended this way finishes its execution request.
 
     The adapter for callers that hold the ``flow`` enums, such as
     :class:`ExecutionFinalization` and the execution coordinator. It passes
@@ -239,9 +239,10 @@ def finishes_request(
     failed attempt finishes one when it drained under
     ``continue_independent``, when it stopped at its first step failure under
     ``fail_fast``, and when preflight rejected the plan under either policy.
-    Every other ending leaves the request eligible for another attempt; of
-    those the engine produces, a cancelled attempt and one aborted by an
-    infrastructure failure.
+    Every other ending finishes nothing; of those the engine produces, a
+    cancelled attempt and one aborted by an infrastructure failure. The
+    answer is about the ending alone: whether the result was then recorded,
+    and whether a newer request is open, only the stored plan document shows.
 
     Args:
         outcome: The attempt's overall outcome.
@@ -249,7 +250,9 @@ def finishes_request(
         failure_policy: The failure policy the attempt ran under.
 
     Returns:
-        bool: True if the request is finished and should be finalized.
+        bool: True if the ending qualifies to be recorded as finishing the
+        request the attempt was admitted with, so the attempt is to be
+        finalized; it says nothing of whether it was recorded.
     """
     return read.finishes_request(
         outcome.value, termination_reason.value, failure_policy

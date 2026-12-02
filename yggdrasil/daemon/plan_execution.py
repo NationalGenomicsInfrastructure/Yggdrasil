@@ -24,16 +24,16 @@ recorded":
    not going to run, such as a duplicate, gets no execution ID and leaves no
    trace in reporting.
 3. **Interpretation.** The report's termination reason decides whether the
-   request finished, by the rule of ``finishes_request`` in
+   attempt finished its request, by the rule of ``finishes_request`` in
    ``yggdrasil.contract.read``, applied through its adapter for the ``flow``
    enums in ``yggdrasil/storage/plan_updates.py``; the type of any exception
-   does not, since a step body can raise any exception type itself. A
-   request is consumed when an attempt succeeds, when a
-   ``continue_independent`` attempt drains with failures, when a
-   ``fail_fast`` attempt stops at its first step failure, and when preflight
-   rejects the plan under either policy. Any other ending, such as a
-   cancelled attempt or one aborted by an infrastructure failure, leaves the
-   token untouched, so the plan stays eligible.
+   does not, since a step body can raise any exception type itself. An
+   attempt finishes its request when it succeeds, when it drains with
+   failures under ``continue_independent``, when it stops at its first step
+   failure under ``fail_fast``, and when preflight rejects the plan under
+   either policy. Any other ending, such as a cancelled attempt or one
+   aborted by an infrastructure failure, leaves the token untouched, so the
+   plan stays eligible.
 4. **Finalization.** A finished request is recorded through the plan store's
    generation-safe finalizer, with a bounded number of attempts.
 
