@@ -588,6 +588,40 @@ class FinishedFailureScenarios:
                 self.assertTrue(is_eligible(after))
         self.assertNotIn("b", self.steps.calls)
 
+    def test_an_aborted_attempt_finishes_nothing_under_either_policy(self):
+        # An infrastructure failure in the second step aborts the attempt
+        # after the first step succeeded. The attempt did not end on the
+        # plan's own terms: whatever the policy, its request stays open and
+        # the stored plan is as it was.
+        def abort(ctx):
+            raise OrchestrationError("the work root is unwritable")
+
+        self.steps.behaviors["b"] = abort
+        for policy in POLICIES:
+            with self.subTest(policy=policy):
+                plan = chain_plan(policy, plan_id=f"{PLAN_ID}_{policy}")
+                before = self.save(plan)
+                finalizations = self.store.calls["finalize"]
+
+                result = self.execute(plan.plan_id)
+
+                self.assertEqual(result.status, ExecutionStatus.UNFINISHED)
+                report = result.report
+                self.assertEqual(
+                    report.termination_reason, TerminationReason.ORCHESTRATION_ERROR
+                )
+                self.assertEqual(report.outcome, ExecutionOutcome.FAILED)
+                self.assertEqual(report.step_outcomes["a"], StepOutcome.SUCCEEDED)
+                self.assertEqual(self.store.calls["finalize"], finalizations)
+                after = self.stored(plan.plan_id)
+                self.assertEqual(
+                    (after["run_token"], after["executed_run_token"]),
+                    (before["run_token"], before["executed_run_token"]),
+                )
+                self.assertNotIn("last_finalized_execution", after)
+                self.assertTrue(is_eligible(after))
+        self.assertEqual(self.steps.calls, ["a", "b", "a", "b"])
+
     # ----- a result whose recording cannot be confirmed -----
 
     def pending_failure(self, *, landed):
