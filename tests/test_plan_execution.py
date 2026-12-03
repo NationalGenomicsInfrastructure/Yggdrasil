@@ -2159,46 +2159,57 @@ class ResolvingLineScenarios:
     def test_a_spent_round_names_the_token_that_had_it(self):
         # Another writer can lower the tokens. A token below the one whose
         # round is spent never had a round of its own, so the line names the
-        # token that had it and the token that waits.
+        # token that had it and the token that waits. That holds for the
+        # pending request's own token too: after run_token 2's round, a
+        # return to run_token 0 waits for a request newer than 2, not merely
+        # newer than 0.
         self.steps.fail("a", RuntimeError("bad sample sheet"))
         self.save()
         self.store.fail_finalize(*[RETRYABLE] * 6)
         first = self.execute()
         self.update(run_token=2)
         newer = self.execute()
+        self.assertEqual(
+            [r.status for r in (first, newer)],
+            [ExecutionStatus.FINALIZATION_PENDING] * 2,
+        )
         self.assertIn("so run_token 2 waits", newer.message)
-        self.update(run_token=1)
-        del self.journal[:]
-
-        result, line, _ = self.logged(self.execute)
-
-        self.assertEqual(
-            [r.status for r in (first, newer, result)],
-            [ExecutionStatus.FINALIZATION_PENDING] * 3,
-        )
         execution_id = first.report.execution_id
-        self.assertEqual(line.levelno, logging.ERROR)
-        self.assertEqual(
-            line.getMessage(),
-            f"Plan '{PLAN_ID}' has a pending finalization of execution "
-            f"'{execution_id}' (run_token 0); run_token 2 already had its retry, "
-            "which could not confirm the recording, so run_token 1 waits; only a "
-            "run request newer than run_token 2 retries it again",
-        )
-        # Read once; no finalization call, no attempt.
-        self.assertEqual(self.journal, ["read"])
-        self.assertEqual(len(self.engine.contexts), 1)
-        pending = self.coordinator.pending_finalization(PLAN_ID)
-        assert pending is not None, "no pending finalization"
-        self.assertEqual(pending.execution_id, execution_id)
 
-        # As the line says: run_token 2 retries nothing, run_token 3 does.
+        for lowered in (1, 0):
+            with self.subTest(run_token=lowered):
+                self.update(run_token=lowered)
+                del self.journal[:]
+
+                result, line, _ = self.logged(self.execute)
+
+                self.assertEqual(
+                    result.status, ExecutionStatus.FINALIZATION_PENDING, result.message
+                )
+                self.assertEqual(line.levelno, logging.ERROR)
+                self.assertEqual(
+                    line.getMessage(),
+                    f"Plan '{PLAN_ID}' has a pending finalization of execution "
+                    f"'{execution_id}' (run_token 0); run_token 2 already had its "
+                    "retry, which could not confirm the recording, so run_token "
+                    f"{lowered} waits; only a run request newer than run_token 2 "
+                    "retries it again",
+                )
+                # Read once; no finalization call, no attempt.
+                self.assertEqual(self.journal, ["read"])
+                self.assertEqual(len(self.engine.contexts), 1)
+                pending = self.coordinator.pending_finalization(PLAN_ID)
+                assert pending is not None, "no pending finalization"
+                self.assertEqual(pending.execution_id, execution_id)
+
+        # As the lines say: run_token 2 retries nothing, run_token 3 does.
+        del self.journal[:]
         self.update(run_token=2)
         self.execute()
-        self.assertEqual(self.journal, ["read", "read"])
+        self.assertEqual(self.journal, ["read"])
         self.update(run_token=3)
         self.execute()
-        self.assertEqual(self.journal[2:4], ["read", "finalize:0"])
+        self.assertEqual(self.journal[1:3], ["read", "finalize:0"])
 
 
 class TestResolvingLineSQLite(ResolvingLineScenarios, ControlTestCase):

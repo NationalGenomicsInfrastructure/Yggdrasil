@@ -1356,9 +1356,12 @@ class PlanExecutionCoordinator:
         pending results wait for, and it buys exactly one bounded retry cycle.
         Any other request, for the pending run token or for one no newer than
         the last token that had its cycle, leaves the pending result untouched
-        and retries nothing, however often it is repeated. Its line names the
-        token that waits and, when that is not the one that had the cycle,
-        the token that did.
+        and retries nothing, however often it is repeated. Before any token has
+        had its cycle, the line for the pending run token says that a newer run
+        request retries the finalization first. After one has, the line for
+        every such request, the pending run token's too, names that token,
+        which a further request has to be newer than, and, if it is another,
+        the token handed over, which waits.
 
         Args:
             plan_doc_id: The plan document.
@@ -1412,11 +1415,9 @@ class PlanExecutionCoordinator:
             return
         requested_token = token_pair(doc).run
         assert requested_token is not None  # judged above: the pair is valid
-        if requested_token <= request.run_token:
-            raise still_pending(
-                "not executing the plan again; a newer run request retries the "
-                "finalization first"
-            )
+        # A spent cycle is checked first: once a newer token has had it, only a
+        # request newer than that token retries, whichever token is handed over
+        # now, the pending one included.
         retried_for = pending.retried_for
         if retried_for is not None and requested_token == retried_for:
             raise still_pending(
@@ -1431,6 +1432,11 @@ class PlanExecutionCoordinator:
                 f"confirm the recording, so run_token {requested_token} waits; "
                 f"only a run request newer than run_token {retried_for} retries "
                 "it again"
+            )
+        if requested_token <= request.run_token:
+            raise still_pending(
+                "not executing the plan again; a newer run request retries the "
+                "finalization first"
             )
 
         self._logger.info(
