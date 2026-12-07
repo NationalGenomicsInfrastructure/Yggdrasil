@@ -498,7 +498,7 @@ footer{border-top:1px solid var(--line);padding-top:18px;font-size:12.5px;color:
 </section>
 
 <footer>
-  <p>Drawn from the Yggdrasil source and documentation on the <code>dev</code> branch at <code>7141f44</code>, the v0.6.0 candidate. Checked against <code>v0.6.0</code>. The example plan is simplified from the demux realm, whose real plans have more steps per lane.</p>
+  <p>First drawn from Yggdrasil <code>v0.6.0</code>, and updated with the documentation since. The example plan is simplified from the demux realm, whose real plans have more steps per lane.</p>
   <p>Left out on purpose: the eligible plan passes through the core&rsquo;s event routing on its way to the coordinator; PlanWatcher keeps a checkpoint too; DataAccess writes are traced into a step&rsquo;s event stream.</p>
 </footer>
 
@@ -759,9 +759,9 @@ var INSIDE={
     ['s4','If the daemon is stopping','The engine is asked to start no new step. The running step finishes, and the coordinator keeps waiting for it.']]},
    {name:'Interpret the report',sub:'The termination reason decides whether the request is finished. The type of an exception never does.',rows:[
     ['i1','Every step succeeded or was reused','','ok','finished · succeeded'],
-    ['i2','Drained with failures','Only under `continue_independent`: everything that could run did.','ok','finished · failed','Running it again unchanged would not help, so the token is consumed.'],
+    ['i2','Drained with failures','Only under `continue_independent`: everything that could run did.','ok','finished · failed','Running it again unchanged would not help, so the result goes on to be recorded.'],
     ['i3','Rejected by preflight','Under either policy. The same plan would be rejected again.','ok','finished · failed'],
-    ['i4','Stopped at the first failure','Under `fail_fast`: the steps after it are never reached.','ok','finished · failed','The token is consumed: it runs again only on a new request.'],
+    ['i4','Stopped at the first failure','Under `fail_fast`: the steps after it are never reached.','ok','finished · failed','This ending qualifies to finish the request as failed; the coordinator now tries to record it.'],
     ['i6','Aborted by an infrastructure failure','An orchestration error, under either policy, such as an unwritable event spool or a step module that fails to import.','keep','UNFINISHED','Nothing recorded. The plan stays eligible.'],
     ['i5','Interrupted before it drained','By shutdown, or by a step raising its own cancellation.','keep','CANCELLED','Nothing recorded. The plan stays eligible.']]},
    {name:'Record the result',sub:'Only a finished request gets here. The plan is reread and judged again before every write.',rows:[
@@ -776,7 +776,7 @@ var INSIDE={
    {label:'A stale event for a draft',path:['c1','c2','a1','a2','a4'],end:['a5'],story:'The event only says that the document changed. The read shows a draft, so the request ends as not eligible. Nothing was reserved, published or written, and the plan is looked at again the next time it changes.'},
    {label:'A second request during a run',end:['c1','a7','r6'],story:'The plan is in flight, so the request waits. When the cycle ends, the plan is read again. A newer request runs. The request that was just attempted is a duplicate and is not run twice.'},
    {label:'The plan is regenerated mid-run',path:CS.concat(['i1']),end:['r1'],story:'The attempt finishes its request, but the reread shows another generation. A result is never recorded onto a version that did not run, so it is dropped as superseded. The new generation waits for its own approval.'},
-   {label:'The plan store fails at the end',path:CS.concat(['i1','r1','r2','r3']),end:['r4','r5','a3'],story:'After three tries nothing has confirmed the write, so the result is kept in memory, and other plans carry on. A write can land and lose its acknowledgement, so whether the plan document holds the result is not known. This plan is not executed again while the result is pending: a newer request first gets one more round of tries to record it. A restart loses the pending result and nothing else: what the plan document then holds decides.'},
+   {label:'The plan store fails at the end',path:CS.concat(['i1','r1','r2','r3']),end:['r4','r5','a3'],story:'After three tries nothing has confirmed the write, so the result is kept in memory, and other plans carry on. A write can land and lose its acknowledgement, so whether the plan document holds the result is not known. This plan is not executed again while the result is pending. A newer request settles it first, from the plan document: if that already holds the result, or shows that it can no longer be recorded, nothing is written; otherwise the newer request gets one more round of tries to record it. A restart loses the pending result and nothing else: what the plan document then holds decides.'},
    {label:'The daemon stops mid-run',path:CS,end:['s4','i5'],story:'No new step starts and the running step finishes. If that drained the plan, the result is recorded as usual. If not, the attempt ends as cancelled: nothing is recorded and the plan stays eligible.'},
    {label:'A step fails under fail_fast',path:CS.concat(['i4','r1','r2','r3']),end:['r4'],story:'The attempt stops at the failure, and the request is finished, as failed: the outcome and the executed token are recorded together. Nothing runs it again by itself: it runs again only on a new request.'},
    {label:'A newer release wrote the plan',path:['c1','c2','a1'],end:['a2'],story:'Family 2 is unknown to this release, so the plan is not executed and nothing is written. Normally PlanWatcher never hands such a plan over. This check covers a document that changed after the watcher saw it.'}]},
@@ -1248,7 +1248,7 @@ var INSIDE={
     elElig.innerHTML=li(true,'`schema_version` names a supported family','yes')+li(true,'the tokens are a valid pair','yes')+li(c3,'`status` is `approved`',c3?'yes':'no')+li(c4,'`run_token` is above `executed_run_token`',P.run_token+' > '+P.executed+(c4?'':' is false'));
     var el=c3&&c4;
     elVerdict.className='verdict'+(el?' yes':'');
-    elVerdict.textContent=el?(busy?'Eligible · an attempt is in flight':'Eligible · runs on the next change to this document'):(!c3?'Not eligible · still a draft':'Not eligible · the latest request is finished');
+    elVerdict.textContent=el?(busy?'Eligible · an attempt is in flight':(A&&A.cap.gen===P.gen?'Eligible · the newer request runs next':'Eligible · runs next')):(!c3?'Not eligible · still a draft':'Not eligible · the latest request is finished');
     /* attempt */
     STEPS.forEach(function(s){
       var st=A?A.steps[s.id]:'planned';
