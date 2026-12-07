@@ -324,7 +324,7 @@ Available steps (for custom mode):
   "type": "ygg_test_scenario",
   "recipe": "random_fail",
   "name": "Random Failure (50%)",
-  "description": "50% chance of failure; rerun it to roll again",
+  "description": "50% chance of failure; rerun a failed run to roll again",
   "auto_run": true
 }
 ```
@@ -334,7 +334,8 @@ Available steps (for custom mode):
 - Step 2 (random_step) has 50% chance of failure
   - If succeeds: Step 3 (echo_end) executes; plan completes
   - If fails: Plan execution halts, step 3 is unreached, and the request is finished, as failed (as in [Scenario 4](#scenario-4-fail-fast))
-- A rerun, by raising `run_token`, rolls again: step 1 is reused (`step.skipped`), and step 2 runs again
+- After a failure, a rerun, by raising `run_token`, rolls again: step 1 is reused (`step.skipped`), and step 2 runs again (`step.random_roll`)
+- After a success, a rerun of the unchanged plan reuses all three steps, and nothing rolls
 
 **Variant (90% failure for testing repeated failures)**:
 ```json
@@ -343,7 +344,7 @@ Available steps (for custom mode):
   "type": "ygg_test_scenario",
   "recipe": "random_fail",
   "name": "Random Failure (90%)",
-  "description": "90% failure rate; usually fails again on a rerun",
+  "description": "90% failure rate; a rerun after a failure usually fails again",
   "auto_run": true,
   "overrides": {
     "random_step": {
@@ -503,7 +504,7 @@ Available steps (for custom mode):
 
 ## Scenario 13: Parallel Random Failures
 
-**Purpose**: Test parallel step execution where all must succeed.
+**Purpose**: Test three steps that have no dependencies on one another, where all must succeed.
 
 **Insert as**:
 ```json
@@ -525,7 +526,7 @@ Available steps (for custom mode):
 
 **Expected**:
 - init step runs first
-- chaos1, chaos2, chaos3 run in parallel (all depend on init)
+- chaos1, chaos2, chaos3 have no dependencies on one another (all depend on init)
 - Each has 30% failure probability
 - **Probability all succeed:** 0.7³ = 34.3% (a rerun is likely to be needed)
 - finish only runs if all chaos steps succeed
@@ -873,10 +874,10 @@ cat $YGG_EVENT_SPOOL/.../step_succeeded.json | jq .
 
 ```bash
 # Get plan document
-curl http://localhost:5984/yggdrasil_plans/test_scenario:simple_success | jq .
+curl http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:simple_success | jq .
 
 # Extract key fields
-curl http://localhost:5984/yggdrasil_plans/test_scenario:simple_success | \
+curl http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:simple_success | \
   jq '{status, run_token, executed_run_token, realm}'
 ```
 
@@ -908,7 +909,7 @@ curl -X POST http://localhost:5984/yggdrasil \
 
 2. **Verify plan is drafted**:
 ```bash
-curl http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval | \
+curl http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:pending_approval | \
   jq '{status, run_token, executed_run_token}'
 # Should show: status="draft", run_token=0, executed_run_token=-1
 ```
@@ -916,12 +917,12 @@ curl http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval | \
 3. **Simulate approval**. Approval changes only the approval fields: it neither raises nor resets the tokens. The new plan's `run_token=0` and `executed_run_token=-1` already let it run once it is approved.
 ```bash
 # Fetch the current document, with its _rev
-PLAN=$(curl -s http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval)
+PLAN=$(curl -s http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:pending_approval)
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 # Approve it: change the approval fields only, and keep _rev, both tokens
 # and every other field exactly as fetched
-curl -X PUT http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval \
+curl -X PUT http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:pending_approval \
   -H "Content-Type: application/json" \
   -d "$(echo "$PLAN" | jq --arg now "$NOW" \
     '.status="approved" | .approved_at=$now | .approved_by="tester" | .updated_at=$now')"

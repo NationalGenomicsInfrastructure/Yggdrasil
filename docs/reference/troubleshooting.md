@@ -197,7 +197,23 @@ Only confirmed defects of the plan are rejected. A step module that exists but c
 
 A pending result is dropped instead when the execution coordinator reads the plan's document and finds it of another family than the one the result was captured under. The log then says, at WARNING, `Dropping the pending finalization of execution '<execution_id>': the schema_version of plan '<plan_id>' is now ...`, ending `This coordinator will not retry this finalization. The attempt report remains in the event spool`. On the watcher path, which the daemon and run-once use, the coordinator reads the document when PlanWatcher hands the plan over, and PlanWatcher does not hand over a document of no supported family: it logs `Plan '<plan_id>' is not executed: its schema_version is ...` instead, and the result stays pending while the document is outside the family. A coordinator read that does find the document outside the family still drops the result: a read by a caller that bypasses the watcher, or one made after the document left the family once the watcher had handed the plan over.
 
-**Resolution:** Nothing needs doing because recording could not be confirmed. Raising `run_token` is a request to run the plan again. When one arrives, the daemon first tries once more to record the pending result, and runs the new request only once the old result is recorded or refused for good. If the tokens are the reason, correct them so that they form a valid pair, with `run_token` above the pending request's token. A restart loses the pending result and nothing else: the plan document then decides whether the request is finished or still [eligible](plan_execution.md#which-endings-finish-a-request), so realm steps must tolerate running again. See [Plan Execution](plan_execution.md#when-a-result-cannot-be-recorded).
+**Resolution:** Nothing needs doing because recording could not be confirmed. Raising `run_token` is a request to run the plan again. When one arrives, the daemon first settles the pending result: if the plan document already holds it, or shows that it can no longer be recorded there, nothing is written; otherwise the daemon tries once more to record it. It runs the new request only once the old result is recorded or refused for good. If the tokens are the reason, correct them so that they form a valid pair, with `run_token` above the pending request's token. A restart loses the pending result and nothing else: the plan document then decides whether the request is finished or still [eligible](plan_execution.md#which-endings-finish-a-request), so realm steps must tolerate running again. See [Plan Execution](plan_execution.md#when-a-result-cannot-be-recorded).
+
+### Result recorded, with a newer request open
+
+**Symptom:** The line that resolves the request ends `recorded executed_run_token=<n>; run_token <m> is already requested and still open`.
+
+**Explanation:** `run_token` was raised to `<m>` while the attempt ran. The attempt's result is recorded for request `<n>`, the one it ran for, and the newer request `<m>` is open: the plan is [eligible](plan_execution.md#which-endings-finish-a-request) for it.
+
+**Resolution:** Nothing needs doing. Leave the newer request alone: raising `run_token` again would only add another request.
+
+### Result refused for good
+
+**Symptom:** The log says, at WARNING, `finished, but recording its result was refused for good: Cannot finalize execution '<execution_id>' of plan '<plan_id>' (generation '<generation>', run_token <n>): <reason>; nothing is kept pending`.
+
+**Explanation:** The plan was regenerated, deleted or given to another authority while the attempt ran, its document changed family, or another execution recorded the request first. The line names the generation and the `run_token` that were attempted, and the reason. The result is not applied, now or later, and nothing is kept pending for this attempt.
+
+**Resolution:** Nothing for the old request. Whether anything runs is decided by the plan as it now stands, by its own approval, tokens and authority: read the current plan document if you need to know.
 
 ---
 
