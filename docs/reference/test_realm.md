@@ -24,7 +24,7 @@ Available recipes:
 
 Standard recipes (selected via `"recipe"` field, in RECIPES registry):
 - **happy_path**: All steps succeed (echo_start → brief_sleep(0.5s) → echo_end)
-- **random_fail**: Probabilistic failure (50% chance by default) - tests retry logic
+- **random_fail**: Probabilistic failure (50% chance by default): a plan that fails about half the time
 - **fail_fast**: First step always fails
 - **fail_mid_plan**: Succeeds initially (echo → sleep), then fails mid-execution
 - **long_running**: Extended sleep (30s default) for testing responsiveness
@@ -196,7 +196,8 @@ Available steps (for custom mode):
 - Step 1 (fail_immediately) fails with RuntimeError (emits `step.failed`)
 - Step 2 (never_reached) never executes: it is unreached, not blocked
 - Plan execution halts with error
-- `executed_run_token` NOT updated (plan remains eligible for retry): a `fail_fast` failure does not finish its request
+- The request is finished, as failed: `executed_run_token` equals `run_token`, `status` stays `"approved"`, and `last_finalized_execution` has `outcome` `"failed"` and `termination_reason` `"failed_fast"`
+- The plan does not run again until `run_token` is raised (see [Rerunning a Failed Scenario](#rerunning-a-failed-scenario))
 
 ---
 
@@ -221,9 +222,8 @@ Available steps (for custom mode):
 - Step 2 (brief_sleep, 0.3s) succeeds (emits `step.succeeded`)
 - Step 3 (mid_failure) fails with RuntimeError (emits `step.failed`)
 - Step 4 (never_reached) never executes
-- Plan marked as failed
-- `executed_run_token` NOT updated (eligible for retry)
-- With `"failure_policy": "continue_independent"`, step 4 is blocked instead, and the request is finished: `executed_run_token` is updated and `last_finalized_execution.outcome` is `"failed"`
+- The request is finished, as failed: `executed_run_token` equals `run_token`, and `last_finalized_execution` has `outcome` `"failed"` and `termination_reason` `"failed_fast"`
+- With `"failure_policy": "continue_independent"`, step 4 is blocked instead of unreached, and `termination_reason` is `"completed"`
 
 ---
 
@@ -313,9 +313,9 @@ Available steps (for custom mode):
 
 ---
 
-## Scenario 9: Random Failure (Retry Logic Test)
+## Scenario 9: Random Failure (Rerun Test)
 
-**Purpose**: Test probabilistic failure and retry logic.
+**Purpose**: Test probabilistic failure, and rerunning a failed plan.
 
 **Insert as**:
 ```json
@@ -324,7 +324,7 @@ Available steps (for custom mode):
   "type": "ygg_test_scenario",
   "recipe": "random_fail",
   "name": "Random Failure (50%)",
-  "description": "50% chance of failure; ideal for testing retry mechanisms",
+  "description": "50% chance of failure; rerun a failed run to roll again",
   "auto_run": true
 }
 ```
@@ -333,17 +333,18 @@ Available steps (for custom mode):
 - Step 1 (echo_start) always succeeds
 - Step 2 (random_step) has 50% chance of failure
   - If succeeds: Step 3 (echo_end) executes; plan completes
-  - If fails: Plan execution halts; `executed_run_token` NOT updated (eligible for retry)
-- On retry (manual re-approval or automatic), rolls dice again
+  - If fails: Plan execution halts, step 3 is unreached, and the request is finished, as failed (as in [Scenario 4](#scenario-4-fail-fast))
+- After a failure, a rerun, by raising `run_token`, rolls again: step 1 is reused (`step.skipped`), and step 2 runs again (`step.random_roll`)
+- After a success, a rerun of the unchanged plan reuses all three steps, and nothing rolls
 
-**Variant (90% failure for testing retry resilience)**:
+**Variant (90% failure for testing repeated failures)**:
 ```json
 {
   "_id": "test_scenario:random_fail_90",
   "type": "ygg_test_scenario",
   "recipe": "random_fail",
   "name": "Random Failure (90%)",
-  "description": "90% failure rate; tests retry exhaustion",
+  "description": "90% failure rate; a rerun after a failure usually fails again",
   "auto_run": true,
   "overrides": {
     "random_step": {
@@ -478,7 +479,7 @@ Available steps (for custom mode):
   "_id": "test_scenario:isolated_random",
   "type": "ygg_test_scenario",
   "name": "Isolated Random Step",
-  "description": "Single random_fail step at 50% for quick retry testing",
+  "description": "Single random_fail step at 50%, quick to rerun",
   "auto_run": true,
   "steps": [
     {
@@ -495,15 +496,15 @@ Available steps (for custom mode):
 
 **Expected**:
 - 50% chance of immediate success
-- 50% chance of immediate failure (eligible for retry)
-- Fastest scenario for testing retry logic
+- 50% chance of immediate failure, which finishes the request, as failed
+- Fastest scenario for trying reruns
 - No dependencies, just pure random outcome
 
 ---
 
 ## Scenario 13: Parallel Random Failures
 
-**Purpose**: Test parallel step execution where all must succeed.
+**Purpose**: Test three steps that have no dependencies on one another, where all must succeed.
 
 **Insert as**:
 ```json
@@ -525,9 +526,9 @@ Available steps (for custom mode):
 
 **Expected**:
 - init step runs first
-- chaos1, chaos2, chaos3 run in parallel (all depend on init)
+- chaos1, chaos2, chaos3 have no dependencies on one another (all depend on init)
 - Each has 30% failure probability
-- **Probability all succeed:** 0.7³ = 34.3% (high chance of retry needed)
+- **Probability all succeed:** 0.7³ = 34.3% (a rerun is likely to be needed)
 - finish only runs if all chaos steps succeed
 - Tests dependency fan-out and fan-in patterns
 
@@ -558,7 +559,7 @@ Available steps (for custom mode):
 - Step 2 (chaos) has 50% chance of failure
 - If chaos fails: artifact was still created (partial execution)
 - If chaos succeeds: verify step confirms completion
-- Tests artifact persistence across retries
+- Tests artifact persistence across reruns: on a rerun, step 1 is reused and its file is still there
 
 ---
 
@@ -759,7 +760,7 @@ resolved `doc_id`, `identity`, and `operation` are visible in step metrics.
 - The request is finished: `executed_run_token` equals `run_token`, `status` stays `"approved"`, and `last_finalized_execution.outcome` is `"failed"`. The plan does not run again until `run_token` is raised
 - After raising `run_token`, the rerun reuses every step that succeeded (`step.skipped`), unless its declared output was deleted, and runs the two failing steps again
 
-With `"failure_policy": "fail_fast"`, the same plan stops at `update_metadata`. The lane steps are unreached, and the plan stays eligible.
+With `"failure_policy": "fail_fast"`, the same plan stops at `update_metadata`. The lane steps are unreached, and the request is finished, as failed, with `termination_reason` `"failed_fast"`.
 
 ---
 
@@ -873,10 +874,10 @@ cat $YGG_EVENT_SPOOL/.../step_succeeded.json | jq .
 
 ```bash
 # Get plan document
-curl http://localhost:5984/yggdrasil_plans/test_scenario:simple_success | jq .
+curl http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:simple_success | jq .
 
 # Extract key fields
-curl http://localhost:5984/yggdrasil_plans/test_scenario:simple_success | \
+curl http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:simple_success | \
   jq '{status, run_token, executed_run_token, realm}'
 ```
 
@@ -908,7 +909,7 @@ curl -X POST http://localhost:5984/yggdrasil \
 
 2. **Verify plan is drafted**:
 ```bash
-curl http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval | \
+curl http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:pending_approval | \
   jq '{status, run_token, executed_run_token}'
 # Should show: status="draft", run_token=0, executed_run_token=-1
 ```
@@ -916,12 +917,12 @@ curl http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval | \
 3. **Simulate approval**. Approval changes only the approval fields: it neither raises nor resets the tokens. The new plan's `run_token=0` and `executed_run_token=-1` already let it run once it is approved.
 ```bash
 # Fetch the current document, with its _rev
-PLAN=$(curl -s http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval)
+PLAN=$(curl -s http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:pending_approval)
 NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 # Approve it: change the approval fields only, and keep _rev, both tokens
 # and every other field exactly as fetched
-curl -X PUT http://localhost:5984/yggdrasil_plans/test_scenario:pending_approval \
+curl -X PUT http://localhost:5984/yggdrasil_plans/test_realm:test_scenario:pending_approval \
   -H "Content-Type: application/json" \
   -d "$(echo "$PLAN" | jq --arg now "$NOW" \
     '.status="approved" | .approved_at=$now | .approved_by="tester" | .updated_at=$now')"
@@ -935,15 +936,15 @@ tail -f yggdrasil.log | grep "Eligible plan detected"
 
 ---
 
-## Testing Retry Logic (Future Implementation)
+## Rerunning a Failed Scenario
 
-Once retry logic is implemented, use **fail_fast** or **fail_mid_plan** scenarios:
+A failure finishes its request, under either policy, so a failed scenario does not run again by itself. To try a rerun, use the **fail_fast**, **fail_mid_plan** or **random_fail** scenarios:
 
 1. Insert a failing scenario
-2. Observe plan fails (executed_run_token NOT updated)
-3. Verify plan remains eligible: `is_eligible(plan_doc) == True`, with `is_eligible` from `yggdrasil.contract.read`
-4. Trigger retry (manual re-approval or automatic)
-5. Observe re-execution
+2. Observe that the request is finished, as failed: `executed_run_token` equals `run_token`, and `last_finalized_execution.outcome` is `"failed"`
+3. Verify that the plan is not eligible: `is_eligible(plan_doc) == False`, with `is_eligible` from `yggdrasil.contract.read`. Approving it again, or any other change to the plan document that is not a new request, does not make it run
+4. Request a rerun: raise `run_token` by one, conditionally on the `_rev` you fetched, as [Requesting a rerun](plan_execution.md#requesting-a-rerun) describes
+5. Observe the new attempt: steps whose success is still valid are reused (`step.skipped`), and the step that failed runs again
 
 ---
 
