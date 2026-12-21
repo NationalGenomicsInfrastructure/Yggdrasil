@@ -361,9 +361,11 @@ class CouchDBHandler:
             ApiException: Backend failure, including a missing view when no
                 ``selector`` was given to fall back to.
         """
-        if selector is None and view is None:
-            raise ValueError("find_documents() requires a selector, a view, or both.")
         if view is None:
+            if selector is None:
+                raise ValueError(
+                    "find_documents() requires a selector, a view, or both."
+                )
             return self._find_documents_mango(selector, fields=fields, limit=limit)
         try:
             # View exists -> its result is authoritative, even if empty.

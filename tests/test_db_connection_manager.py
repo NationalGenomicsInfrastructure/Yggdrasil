@@ -225,7 +225,9 @@ class TestCouchDBHandler(unittest.TestCase):
         """Test handler raises ExternalSystemUnavailableError if database doesn't exist."""
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.get_database_information.side_effect = ApiException(404, message="not found")
+        mock_client.get_database_information.side_effect = ApiException(
+            404, message="not found"
+        )
 
         with self.assertRaises(ExternalSystemUnavailableError) as ctx:
             CouchDBHandler(
@@ -343,7 +345,9 @@ class TestCouchDBHandler(unittest.TestCase):
         """Test that a non-404 ApiException during db verification is re-raised."""
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.get_database_information.side_effect = ApiException(403, message="forbidden")
+        mock_client.get_database_information.side_effect = ApiException(
+            403, message="forbidden"
+        )
 
         with self.assertRaises(ApiException):
             CouchDBHandler(
@@ -430,7 +434,6 @@ class TestCouchDBHandler(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             handler.find_documents({"status": "ready"})
-
 
     def _make_view_handler(self, mock_create_client):
         mock_client = MagicMock()
@@ -894,7 +897,9 @@ class TestCouchDBHandlerPutDocument(unittest.TestCase):
 
     def test_409_api_exception_propagates(self):
         """Conflict (409) from the SDK propagates unchanged."""
-        self.mock_client.put_document.side_effect = ApiException(409, message="conflict")
+        self.mock_client.put_document.side_effect = ApiException(
+            409, message="conflict"
+        )
 
         with self.assertRaises(ApiException) as ctx:
             self.handler.put_document("doc1", {"status": "x"})
@@ -902,7 +907,9 @@ class TestCouchDBHandlerPutDocument(unittest.TestCase):
 
     def test_404_api_exception_propagates(self):
         """Not-found (404) from the SDK propagates unchanged (update on absent doc)."""
-        self.mock_client.put_document.side_effect = ApiException(404, message="not found")
+        self.mock_client.put_document.side_effect = ApiException(
+            404, message="not found"
+        )
 
         with self.assertRaises(ApiException) as ctx:
             self.handler.put_document("doc1", {"status": "x"}, rev="1-abc")
@@ -1001,7 +1008,9 @@ class TestCouchDBHandlerPostDocument(unittest.TestCase):
 
     def test_api_exception_propagates(self):
         """ApiException from the SDK propagates unchanged."""
-        self.mock_client.post_document.side_effect = ApiException(500, message="server error")
+        self.mock_client.post_document.side_effect = ApiException(
+            500, message="server error"
+        )
 
         with self.assertRaises(ApiException) as ctx:
             self.handler.post_document({"status": "x"})
@@ -1163,7 +1172,9 @@ class TestCouchDBHandlerQueryView(unittest.TestCase):
 
     def test_500_api_exception_propagates(self):
         """5xx ApiException propagates unchanged."""
-        self.mock_client.post_view.side_effect = ApiException(500, message="server error")
+        self.mock_client.post_view.side_effect = ApiException(
+            500, message="server error"
+        )
 
         with self.assertRaises(ApiException) as ctx:
             self.handler.query_view("ddoc", "view")
