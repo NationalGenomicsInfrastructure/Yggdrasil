@@ -7,35 +7,12 @@ Tests for:
 """
 
 import os
-import sys
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 import requests
 import requests.exceptions
-
-
-# Create mocks for IBM Cloud SDK classes
-class MockApiException(Exception):
-    def __init__(self, message="", code=None):
-        super().__init__(message)
-        self.code = code
-        self.status_code = code
-        self.message = message
-
-
-# Mock the IBM Cloud SDK modules to avoid import errors in test environment
-mock_api_exception_module = MagicMock()
-mock_api_exception_module.ApiException = MockApiException
-sys.modules["ibm_cloud_sdk_core"] = MagicMock()
-sys.modules["ibm_cloud_sdk_core.api_exception"] = mock_api_exception_module
-sys.modules["ibmcloudant"] = MagicMock()
-sys.modules["ibmcloudant.cloudant_v1"] = MagicMock()
-
-# Import after mocks
-import yggdrasil.couchdb.connection
-
-yggdrasil.couchdb.connection.ApiException = MockApiException
+from ibm_cloud_sdk_core.api_exception import ApiException
 
 from yggdrasil.couchdb.connection import (
     CouchDBClientFactory,
@@ -248,9 +225,7 @@ class TestCouchDBHandler(unittest.TestCase):
         """Test handler raises ExternalSystemUnavailableError if database doesn't exist."""
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.get_database_information.side_effect = MockApiException(
-            "not found", code=404
-        )
+        mock_client.get_database_information.side_effect = ApiException(404, message="not found")
 
         with self.assertRaises(ExternalSystemUnavailableError) as ctx:
             CouchDBHandler(
@@ -291,7 +266,7 @@ class TestCouchDBHandler(unittest.TestCase):
         """Test fetching a non-existent document returns None."""
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.get_document.side_effect = MockApiException("not found", code=404)
+        mock_client.get_document.side_effect = ApiException(404, message="not found")
 
         handler = CouchDBHandler(
             db_name="test_db",
@@ -332,9 +307,7 @@ class TestCouchDBHandler(unittest.TestCase):
         """Test that a non-404 ApiException from get_document is re-raised."""
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.get_document.side_effect = MockApiException(
-            "server error", code=500
-        )
+        mock_client.get_document.side_effect = ApiException(500, message="server error")
 
         handler = CouchDBHandler(
             db_name="test_db",
@@ -343,7 +316,7 @@ class TestCouchDBHandler(unittest.TestCase):
             pass_env="TEST_PASS",
         )
 
-        with self.assertRaises(MockApiException):
+        with self.assertRaises(ApiException):
             handler.fetch_document_by_id("some_doc")
 
     @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
@@ -370,11 +343,9 @@ class TestCouchDBHandler(unittest.TestCase):
         """Test that a non-404 ApiException during db verification is re-raised."""
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.get_database_information.side_effect = MockApiException(
-            "forbidden", code=403
-        )
+        mock_client.get_database_information.side_effect = ApiException(403, message="forbidden")
 
-        with self.assertRaises(MockApiException):
+        with self.assertRaises(ApiException):
             CouchDBHandler(
                 db_name="test_db",
                 url="http://localhost:5984",
@@ -430,7 +401,7 @@ class TestCouchDBHandler(unittest.TestCase):
         """Test that an ApiException from post_find is re-raised."""
         mock_client = MagicMock()
         mock_create_client.return_value = mock_client
-        mock_client.post_find.side_effect = MockApiException("bad request", code=400)
+        mock_client.post_find.side_effect = ApiException(400, message="bad request")
 
         handler = CouchDBHandler(
             db_name="test_db",
@@ -439,7 +410,7 @@ class TestCouchDBHandler(unittest.TestCase):
             pass_env="TEST_PASS",
         )
 
-        with self.assertRaises(MockApiException):
+        with self.assertRaises(ApiException):
             handler.find_documents({"status": "ready"})
 
     @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
@@ -459,6 +430,134 @@ class TestCouchDBHandler(unittest.TestCase):
 
         with self.assertRaises(RuntimeError):
             handler.find_documents({"status": "ready"})
+
+
+    def _make_view_handler(self, mock_create_client):
+        mock_client = MagicMock()
+        mock_create_client.return_value = mock_client
+        handler = CouchDBHandler(
+            db_name="test_db",
+            url="http://localhost:5984",
+            user_env="TEST_USER",
+            pass_env="TEST_PASS",
+        )
+        return handler, mock_client
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_via_view(self, mock_create_client):
+        """View path returns docs (deduped, projected) and skips Mango."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.return_value.get_result.return_value = {
+            "rows": [
+                {"id": "a", "doc": {"_id": "a", "status": "ready", "x": 1}},
+                {"id": "a", "doc": {"_id": "a", "status": "ready", "x": 1}},
+                {"id": "b", "doc": None},
+                {"id": "c", "doc": {"_id": "c", "status": "ready", "x": 3}},
+            ]
+        }
+
+        docs = handler.find_documents(
+            {"status": "ready"},
+            fields=["_id", "x"],
+            limit=10,
+            view=("ddoc", "by_status"),
+            view_key="ready",
+        )
+
+        self.assertEqual(docs, [{"_id": "a", "x": 1}, {"_id": "c", "x": 3}])
+        mock_client.post_view.assert_called_once_with(
+            db="test_db",
+            ddoc="ddoc",
+            view="by_status",
+            include_docs=True,
+            reduce=False,
+            stable=False,
+            key="ready",
+            limit=10,
+        )
+        mock_client.post_find.assert_not_called()
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_no_match_does_not_fall_back(self, mock_create_client):
+        """An existing view with no matching rows returns [] without Mango."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.return_value.get_result.return_value = {"rows": []}
+
+        docs = handler.find_documents(
+            {"status": "ready"}, view=("ddoc", "by_status"), view_key="nope"
+        )
+
+        self.assertEqual(docs, [])
+        mock_client.post_find.assert_not_called()
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_missing_falls_back_to_mango(self, mock_create_client):
+        """A 404 from the view falls back to the Mango query."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.side_effect = ApiException(404, message="not_found")
+        mock_client.post_find.return_value.get_result.return_value = {
+            "docs": [{"_id": "a"}]
+        }
+
+        docs = handler.find_documents(
+            {"status": "ready"}, view=("ddoc", "missing"), view_key="ready"
+        )
+
+        self.assertEqual(docs, [{"_id": "a"}])
+        mock_client.post_find.assert_called_once_with(
+            db="test_db", selector={"status": "ready"}, fields=[], limit=200
+        )
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_only(self, mock_create_client):
+        """A view without a selector queries the view."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.return_value.get_result.return_value = {
+            "rows": [{"id": "a", "doc": {"_id": "a"}}]
+        }
+
+        docs = handler.find_documents(view=("ddoc", "by_status"), view_key="ready")
+
+        self.assertEqual(docs, [{"_id": "a"}])
+        mock_client.post_find.assert_not_called()
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_only_missing_raises(self, mock_create_client):
+        """Without a selector, a missing view raises the 404 instead of falling back."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.side_effect = ApiException(404, message="not_found")
+
+        with self.assertRaises(ApiException) as ctx:
+            handler.find_documents(view=("ddoc", "missing"))
+        self.assertEqual(ctx.exception.status_code, 404)
+        mock_client.post_find.assert_not_called()
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_requires_selector_or_view(self, mock_create_client):
+        """Calling with neither a selector nor a view raises ValueError."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+
+        with self.assertRaises(ValueError):
+            handler.find_documents()
+        mock_client.post_find.assert_not_called()
+        mock_client.post_view.assert_not_called()
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_other_error_re_raises(self, mock_create_client):
+        """Non-404 view errors propagate without falling back."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.side_effect = ApiException(500, message="boom")
+
+        with self.assertRaises(ApiException):
+            handler.find_documents({"status": "ready"}, view=("ddoc", "by_status"))
+        mock_client.post_find.assert_not_called()
 
 
 class TestCouchDBHandlerFetchChangesRaw(unittest.TestCase):
@@ -662,23 +761,23 @@ class TestTransientErrorClassifiers(unittest.TestCase):
     # --- is_transient_doc_fetch_error ---
 
     def test_doc_fetch_error_500_is_transient(self):
-        exc = MockApiException("server error", code=500)
+        exc = ApiException(500, message="server error")
         self.assertTrue(is_transient_doc_fetch_error(exc))
 
     def test_doc_fetch_error_503_is_transient(self):
-        exc = MockApiException("unavailable", code=503)
+        exc = ApiException(503, message="unavailable")
         self.assertTrue(is_transient_doc_fetch_error(exc))
 
     def test_doc_fetch_error_429_is_transient(self):
-        exc = MockApiException("rate limited", code=429)
+        exc = ApiException(429, message="rate limited")
         self.assertTrue(is_transient_doc_fetch_error(exc))
 
     def test_doc_fetch_error_404_is_not_transient(self):
-        exc = MockApiException("not found", code=404)
+        exc = ApiException(404, message="not found")
         self.assertFalse(is_transient_doc_fetch_error(exc))
 
     def test_doc_fetch_error_400_is_not_transient(self):
-        exc = MockApiException("bad request", code=400)
+        exc = ApiException(400, message="bad request")
         self.assertFalse(is_transient_doc_fetch_error(exc))
 
     def test_doc_fetch_error_requests_timeout_is_transient(self):
@@ -795,21 +894,17 @@ class TestCouchDBHandlerPutDocument(unittest.TestCase):
 
     def test_409_api_exception_propagates(self):
         """Conflict (409) from the SDK propagates unchanged."""
-        self.mock_client.put_document.side_effect = MockApiException(
-            "conflict", code=409
-        )
+        self.mock_client.put_document.side_effect = ApiException(409, message="conflict")
 
-        with self.assertRaises(MockApiException) as ctx:
+        with self.assertRaises(ApiException) as ctx:
             self.handler.put_document("doc1", {"status": "x"})
         self.assertEqual(ctx.exception.status_code, 409)
 
     def test_404_api_exception_propagates(self):
         """Not-found (404) from the SDK propagates unchanged (update on absent doc)."""
-        self.mock_client.put_document.side_effect = MockApiException(
-            "not found", code=404
-        )
+        self.mock_client.put_document.side_effect = ApiException(404, message="not found")
 
-        with self.assertRaises(MockApiException) as ctx:
+        with self.assertRaises(ApiException) as ctx:
             self.handler.put_document("doc1", {"status": "x"}, rev="1-abc")
         self.assertEqual(ctx.exception.status_code, 404)
 
@@ -906,11 +1001,9 @@ class TestCouchDBHandlerPostDocument(unittest.TestCase):
 
     def test_api_exception_propagates(self):
         """ApiException from the SDK propagates unchanged."""
-        self.mock_client.post_document.side_effect = MockApiException(
-            "server error", code=500
-        )
+        self.mock_client.post_document.side_effect = ApiException(500, message="server error")
 
-        with self.assertRaises(MockApiException) as ctx:
+        with self.assertRaises(ApiException) as ctx:
             self.handler.post_document({"status": "x"})
         self.assertEqual(ctx.exception.status_code, 500)
 
@@ -1062,19 +1155,17 @@ class TestCouchDBHandlerQueryView(unittest.TestCase):
 
     def test_404_api_exception_propagates(self):
         """ApiException from the SDK propagates unchanged."""
-        self.mock_client.post_view.side_effect = MockApiException("not found", code=404)
+        self.mock_client.post_view.side_effect = ApiException(404, message="not found")
 
-        with self.assertRaises(MockApiException) as ctx:
+        with self.assertRaises(ApiException) as ctx:
             self.handler.query_view("ddoc", "view")
         self.assertEqual(ctx.exception.status_code, 404)
 
     def test_500_api_exception_propagates(self):
         """5xx ApiException propagates unchanged."""
-        self.mock_client.post_view.side_effect = MockApiException(
-            "server error", code=500
-        )
+        self.mock_client.post_view.side_effect = ApiException(500, message="server error")
 
-        with self.assertRaises(MockApiException) as ctx:
+        with self.assertRaises(ApiException) as ctx:
             self.handler.query_view("ddoc", "view")
         self.assertEqual(ctx.exception.status_code, 500)
 

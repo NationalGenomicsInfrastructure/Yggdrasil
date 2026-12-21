@@ -402,11 +402,53 @@ Both clients expose the same read methods (async in planning, sync in execution)
 | Method | Returns | Raises |
 |--------|---------|--------|
 | `get(doc_id)` | `dict \| None` | — |
-| `find(selector)` | `list[dict]` | — |
-| `find_one(selector)` | `dict \| None` | — |
-| `fetch_by_field(field, value)` | `list[dict]` | — |
+| `find(selector=None, *, limit, view)` | `list[dict]` | — |
+| `find_one(selector=None, *, view)` | `dict \| None` | — |
+| `fetch_by_field(field, value, *, limit, view)` | `list[dict]` | — |
 | `require(doc_id)` | `dict` | `DataAccessNotFoundError` if absent |
-| `require_one(selector)` | `dict` | `DataAccessNotFoundError` if no match |
+| `require_one(selector=None, *, view)` | `dict` | `DataAccessNotFoundError` if no match |
+
+### Reading through a CouchDB view
+
+By default, `find`, `find_one`, `fetch_by_field` and `require_one` run a Mango query with `selector`. Pass a `view` dict to read through a CouchDB view instead. It has the same shape as the `view` dict `save()` takes:
+
+| Key | Required | Meaning |
+|-----|----------|---------|
+| `"design"` | yes | Design document name, without the `_design/` prefix |
+| `"view"` | yes | View name |
+| `"key"` | no | Return only rows with this key. Leave it out to read all rows, up to `limit`. |
+
+Other keys raise `ValueError`.
+
+```python
+# View only: a missing view is an error
+docs = client.find(view={"design": "flowcells", "view": "by_flowcell_id", "key": "FC123"})
+
+# View with a selector as fallback: the selector runs only if the view is missing
+docs = client.find(
+    {"flowcell_id": "FC123"},
+    view={"design": "flowcells", "view": "by_flowcell_id", "key": "FC123"},
+)
+
+# fetch_by_field uses `value` as the view key, so leave "key" out
+docs = client.fetch_by_field(
+    "flowcell_id", "FC123", view={"design": "flowcells", "view": "by_flowcell_id"}
+)
+```
+
+You must pass a `selector`, a `view`, or both; passing neither raises `ValueError`. How they interact:
+
+| You pass | View exists | View or its design document missing |
+|----------|-------------|-------------------------------------|
+| `selector` only | — | — (Mango query) |
+| `view` only | View result | `DataAccessQueryError` |
+| both | View result; the selector is not run | Warning logged, then Mango query with `selector` |
+
+An existing view's result is returned as is, even if no rows match. Any other backend error raises `DataAccessQueryError`, with no fallback.
+
+The view path does not evaluate `selector`. When you pass both, choose a view and key that select the same documents as the selector, so both paths give the same result. For `fetch_by_field`, the view must be keyed on `field`, and passing `"key"` in the dict raises `ValueError`.
+
+Documents come back as full bodies. A document the view emits more than once is returned once.
 
 ### Writing — `save()` (execution phase only)
 

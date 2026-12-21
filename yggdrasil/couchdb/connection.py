@@ -29,6 +29,14 @@ from yggdrasil.logging_utils import custom_logger
 logger = custom_logger(__name__)
 
 
+class _ViewNotFoundError(Exception):
+    """Internal: the requested design document or view does not exist."""
+
+    def __init__(self, api_exception: ApiException) -> None:
+        super().__init__(str(api_exception))
+        self.api_exception = api_exception
+
+
 class CouchDBClientFactory:
     """
     Stateless factory for creating CouchDB/CloudantV1 clients.
@@ -311,25 +319,128 @@ class CouchDBHandler:
 
     def find_documents(
         self,
-        selector: dict[str, Any],
+        selector: dict[str, Any] | None = None,
         *,
         fields: list[str] | None = None,
         limit: int = 200,
+        view: tuple[str, str] | None = None,
+        view_key: Any = None,
     ) -> list[dict[str, Any]]:
         """
-        Run a Mango selector query against this database.
+        Find documents in this database, via a view if available, else Mango.
 
-        Uses the cloudant SDK post_find() endpoint.
+        At least one of ``selector`` and ``view`` must be given:
+
+        - selector only: Mango ``post_find()`` query.
+        - view only: view query; a missing view raises the 404 ApiException.
+        - both: view query; only if the view (or its design document) does not
+          exist (HTTP 404) does it fall back to Mango with ``selector``.
+
+        An existing view's result is returned as is, even if empty. The view
+        path does NOT evaluate ``selector``; when passing both, make sure
+        ``view`` + ``view_key`` select the same documents as ``selector``.
 
         Args:
-            selector: Mango query selector dict (e.g. {"status": {"$eq": "ready"}})
+            selector: Optional Mango query selector dict
+                      (e.g. {"status": {"$eq": "ready"}}). Used directly, or as
+                      the fallback when the view is missing.
             fields: Optional list of field names to include in results.
-                    If None or empty, all fields are returned.
+                    If None or empty, all fields are returned. Applied
+                    client-side on the view path.
             limit: Maximum number of documents to return (default: 200)
+            view: Optional ``(ddoc, view_name)`` tuple; ddoc without the
+                  ``_design/`` prefix.
+            view_key: Optional key to filter view rows. When None, all view
+                      rows are returned (up to ``limit``).
 
         Returns:
             List of matching documents. Empty list if no matches.
+
+        Raises:
+            ValueError: Neither ``selector`` nor ``view`` given.
+            ApiException: Backend failure, including a missing view when no
+                ``selector`` was given to fall back to.
         """
+        if selector is None and view is None:
+            raise ValueError("find_documents() requires a selector, a view, or both.")
+        if view is None:
+            return self._find_documents_mango(selector, fields=fields, limit=limit)
+        try:
+            # View exists -> its result is authoritative, even if empty.
+            return self._find_documents_via_view(
+                view, key=view_key, fields=fields, limit=limit
+            )
+        except _ViewNotFoundError as e:
+            ddoc, view_name = view
+            if selector is None:
+                self._logger.error(
+                    "View '%s/%s' not found on '%s' and no selector to fall back to",
+                    ddoc,
+                    view_name,
+                    self.db_name,
+                )
+                raise e.api_exception from None
+            # Only a missing view falls back to Mango.
+            self._logger.warning(
+                "View '%s/%s' not found on '%s'; falling back to Mango query",
+                ddoc,
+                view_name,
+                self.db_name,
+            )
+            return self._find_documents_mango(selector, fields=fields, limit=limit)
+
+    def _find_documents_via_view(
+        self,
+        view: tuple[str, str],
+        *,
+        key: Any,
+        fields: list[str] | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Query a view for documents.
+
+        Returns an empty list when the view exists but no rows match.
+
+        Raises:
+            _ViewNotFoundError: The view or its design document does not exist
+                (HTTP 404); carries the original ApiException.
+            ApiException: Any other backend failure, propagated as-is.
+        """
+        ddoc, view_name = view
+        try:
+            result = self.query_view(
+                ddoc, view_name, key=key, limit=limit, include_docs=True
+            )
+        except ApiException as e:
+            if e.status_code == 404:
+                raise _ViewNotFoundError(e) from e
+            raise
+
+        docs: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for row in result.get("rows") or []:
+            doc = row.get("doc") if isinstance(row, dict) else None
+            if not isinstance(doc, dict):
+                continue  # deleted/missing doc
+            doc_id = doc.get("_id")
+            # A view may emit the same doc multiple times; return it once.
+            if doc_id is not None:
+                if doc_id in seen_ids:
+                    continue
+                seen_ids.add(doc_id)
+            if fields:
+                doc = {f: doc[f] for f in fields if f in doc}
+            docs.append(doc)
+        return docs
+
+    def _find_documents_mango(
+        self,
+        selector: dict[str, Any],
+        *,
+        fields: list[str] | None,
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        """Run a Mango selector query via the cloudant SDK post_find() endpoint."""
         try:
             response = self.server.post_find(
                 db=self.db_name,
@@ -450,7 +561,8 @@ class CouchDBHandler:
             Raw result dict containing at least ``{"rows": [...]}``.
 
         Raises:
-            ApiException: Propagated as-is on backend failure.
+            ApiException: Propagated as-is on backend failure. A 404 (design
+                document or view missing) is logged at debug level only.
         """
         kwargs: dict[str, Any] = {
             "db": self.db_name,
@@ -477,7 +589,10 @@ class CouchDBHandler:
                 return {"rows": []}
             return result
         except ApiException as e:
-            self._logger.error(
+            # 404 = design doc or view missing; callers may handle it (e.g.
+            # find_documents falls back to Mango), so don't log it as an error.
+            log = self._logger.debug if e.status_code == 404 else self._logger.error
+            log(
                 "Cloudant API error in query_view on '%s' ('%s/%s'): %s %s",
                 self.db_name,
                 ddoc,

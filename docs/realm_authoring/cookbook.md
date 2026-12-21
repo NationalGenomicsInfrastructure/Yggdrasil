@@ -371,11 +371,16 @@ def run_processor(ctx: StepContext, item_id: str) -> StepResult:
     # or: client.find_one(selector)                      # first match or None
     # or: client.fetch_by_field(field, value)            # equality shorthand
     # or: client.require_one(selector)                   # raises DataAccessNotFoundError if no match
+    # or: client.find(view={"design": "ddoc", "view": "by_x", "key": x})
+    #                                                    # read through a CouchDB view; add a selector
+    #                                                    # to fall back to it if the view is missing
     config_path = doc["default_config"] if doc else "/fallback/defaults.yaml"
     # ...
 ```
 
 The fetch is visible via step events and metrics (not baked into plan params), which is appropriate when live data is needed at run time.
+
+`find`, `find_one`, `fetch_by_field` and `require_one` also accept a CouchDB view (`view={"design": ..., "view": ..., "key": ...}`, the same shape `save()` takes), which avoids a Mango scan when the database has a view on the field you look up by. The selector is then optional: give one only if you want a fallback when the view is missing. See [Reading through a CouchDB view](../flow_api/overview.md#reading-through-a-couchdb-view) for how the view and the selector interact.
 
 ---
 

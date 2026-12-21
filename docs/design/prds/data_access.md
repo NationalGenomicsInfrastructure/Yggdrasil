@@ -59,11 +59,13 @@ Add an optional `data` field to:
 
 `CouchDBReadClient` supports:
 - `get(doc_id: str) -> dict | None`
-- `find_one(selector: dict) -> dict | None  # always uses limit=1 internally`
-- `find(selector: dict, *, limit: int | None = None) -> list[dict]`
-- `fetch_by_field(field: str, value: Any, *, limit: int | None = None) -> list[dict]`
+- `find_one(selector: dict | None = None, *, view=None) -> dict | None  # always uses limit=1 internally`
+- `find(selector: dict | None = None, *, limit: int | None = None, view=None) -> list[dict]`
+- `fetch_by_field(field: str, value: Any, *, limit: int | None = None, view=None) -> list[dict]`
 - `require(doc_id: str) -> dict` (raises `DataAccessNotFoundError` if missing)
-- `require_one(selector: dict) -> dict` (raises `DataAccessNotFoundError` if no match)
+- `require_one(selector: dict | None = None, *, view=None) -> dict` (raises `DataAccessNotFoundError` if no match)
+
+*Added after v0.2:* `view` is an optional dict with `"design"`, `"view"` and optional `"key"`, the same shape `save()` takes. At least one of `selector` and `view` is required. When `view` is given and exists, its result is returned, even if empty. A missing view (HTTP 404) falls back to the Mango `selector` if one was given, and otherwise raises `DataAccessQueryError`. `fetch_by_field` uses `value` as the view key. See [Reading through a CouchDB view](../../flow_api/overview.md#reading-through-a-couchdb-view).
 
 All methods are `async`. They wrap the synchronous cloudant SDK using `asyncio.to_thread()` (default executor; bounded executor deferred to a future PR).
 
@@ -196,6 +198,7 @@ R1. Misconfiguration causes runtime failures.
 
 R2. View/index needs for field-based lookup (flowcell_id not equal _id).
 - Mitigation: start with selector queries; add dedicated view usage later if performance requires.
+- *Update:* the read methods now take an optional `view`, which falls back to the selector when the view does not exist (see §5.2).
 
 R3. Overreach: realms start depending heavily on external reads.
 - Mitigation: keep API small, read-only, allowlist required, and prefer fetching in steps when possible.

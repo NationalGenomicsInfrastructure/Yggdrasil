@@ -17,6 +17,7 @@ from yggdrasil.flow.data_access.couchdb_data import (
 from yggdrasil.flow.data_access.errors import (
     DataAccessDeniedError,
     DataAccessNotFoundError,
+    DataAccessQueryError,
     DataAccessWriteError,
 )
 from yggdrasil.flow.data_access.models import (
@@ -109,13 +110,51 @@ class TestCouchDBPlanningClient(unittest.IsolatedAsyncioTestCase):
         handler = make_handler_mock(find_result=[])
         client = make_planning_client(handler, options={"max_limit": 10})
         await client.find({"type": "run"}, limit=100)
-        handler.find_documents.assert_called_once_with({"type": "run"}, limit=10)
+        handler.find_documents.assert_called_once_with(
+            {"type": "run"}, limit=10, view=None, view_key=None
+        )
 
     async def test_find_uses_max_limit_when_no_limit_given(self):
         handler = make_handler_mock(find_result=[])
         client = make_planning_client(handler, options={"max_limit": 5})
         await client.find({"type": "run"})
-        handler.find_documents.assert_called_once_with({"type": "run"}, limit=5)
+        handler.find_documents.assert_called_once_with(
+            {"type": "run"}, limit=5, view=None, view_key=None
+        )
+
+    async def test_find_passes_view_through(self):
+        handler = make_handler_mock(find_result=[{"_id": "a"}])
+        client = make_planning_client(handler, options={"max_limit": 5})
+        result = await client.find(
+            {"type": "run"}, view={"design": "ddoc", "view": "by_type", "key": "run"}
+        )
+        self.assertEqual(result, [{"_id": "a"}])
+        handler.find_documents.assert_called_once_with(
+            {"type": "run"}, limit=5, view=("ddoc", "by_type"), view_key="run"
+        )
+
+    async def test_find_one_and_require_one_pass_view_through(self):
+        handler = make_handler_mock(find_result=[{"_id": "a"}])
+        client = make_planning_client(handler)
+        await client.require_one(
+            {"type": "run"}, view={"design": "ddoc", "view": "by_type", "key": "run"}
+        )
+        handler.find_documents.assert_called_once_with(
+            {"type": "run"}, limit=1, view=("ddoc", "by_type"), view_key="run"
+        )
+
+    async def test_fetch_by_field_uses_value_as_view_key(self):
+        handler = make_handler_mock(find_result=[])
+        client = make_planning_client(handler, options={"max_limit": 5})
+        await client.fetch_by_field(
+            "type", "run", view={"design": "ddoc", "view": "by_type"}
+        )
+        handler.find_documents.assert_called_once_with(
+            {"type": {"$eq": "run"}},
+            limit=5,
+            view=("ddoc", "by_type"),
+            view_key="run",
+        )
 
     async def test_require_raises_not_found(self):
         handler = make_handler_mock(get_result=None)
@@ -177,7 +216,113 @@ class TestCouchDBExecutionClientReads(unittest.TestCase):
             handler, permissions=frozenset({"read"}), options={"max_limit": 5}
         )
         client.find({"status": "new"}, limit=100)
-        handler.find_documents.assert_called_once_with({"status": "new"}, limit=5)
+        handler.find_documents.assert_called_once_with(
+            {"status": "new"}, limit=5, view=None, view_key=None
+        )
+
+    def test_find_passes_view_through(self):
+        handler = make_handler_mock(find_result=[{"_id": "a"}])
+        client = make_execution_client(
+            handler, permissions=frozenset({"read"}), options={"max_limit": 5}
+        )
+        result = client.find(
+            {"status": "new"},
+            view={"design": "ddoc", "view": "by_status", "key": "new"},
+        )
+        self.assertEqual(result, [{"_id": "a"}])
+        handler.find_documents.assert_called_once_with(
+            {"status": "new"}, limit=5, view=("ddoc", "by_status"), view_key="new"
+        )
+
+    def test_require_one_passes_view_through(self):
+        handler = make_handler_mock(find_result=[{"_id": "a"}])
+        client = make_execution_client(handler, permissions=frozenset({"read"}))
+        client.require_one(
+            {"status": "new"},
+            view={"design": "ddoc", "view": "by_status", "key": "new"},
+        )
+        handler.find_documents.assert_called_once_with(
+            {"status": "new"}, limit=1, view=("ddoc", "by_status"), view_key="new"
+        )
+
+    def test_fetch_by_field_uses_value_as_view_key(self):
+        handler = make_handler_mock(find_result=[])
+        client = make_execution_client(
+            handler, permissions=frozenset({"read"}), options={"max_limit": 5}
+        )
+        client.fetch_by_field(
+            "status", "new", view={"design": "ddoc", "view": "by_status"}
+        )
+        handler.find_documents.assert_called_once_with(
+            {"status": {"$eq": "new"}},
+            limit=5,
+            view=("ddoc", "by_status"),
+            view_key="new",
+        )
+
+    def test_find_without_view_key_reads_all_rows(self):
+        handler = make_handler_mock(find_result=[])
+        client = make_execution_client(
+            handler, permissions=frozenset({"read"}), options={"max_limit": 5}
+        )
+        client.find({"status": "new"}, view={"design": "ddoc", "view": "by_status"})
+        handler.find_documents.assert_called_once_with(
+            {"status": "new"}, limit=5, view=("ddoc", "by_status"), view_key=None
+        )
+
+    def test_find_rejects_malformed_view(self):
+        handler = make_handler_mock(find_result=[])
+        client = make_execution_client(handler, permissions=frozenset({"read"}))
+        for bad in (
+            {"view": "by_status"},
+            {"design": "ddoc"},
+            {"design": "ddoc", "view": "by_status", "include_docs": False},
+        ):
+            with self.subTest(view=bad), self.assertRaises(ValueError):
+                client.find({"status": "new"}, view=bad)
+        handler.find_documents.assert_not_called()
+
+    def test_fetch_by_field_rejects_key_in_view(self):
+        handler = make_handler_mock(find_result=[])
+        client = make_execution_client(handler, permissions=frozenset({"read"}))
+        with self.assertRaises(ValueError):
+            client.fetch_by_field(
+                "status", "new", view={"design": "ddoc", "view": "v", "key": "x"}
+            )
+        handler.find_documents.assert_not_called()
+
+    def test_find_with_view_only(self):
+        handler = make_handler_mock(find_result=[{"_id": "a"}])
+        client = make_execution_client(
+            handler, permissions=frozenset({"read"}), options={"max_limit": 5}
+        )
+        result = client.find(view={"design": "ddoc", "view": "by_status", "key": "new"})
+        self.assertEqual(result, [{"_id": "a"}])
+        handler.find_documents.assert_called_once_with(
+            None, limit=5, view=("ddoc", "by_status"), view_key="new"
+        )
+
+    def test_find_view_only_missing_view_raises_query_error(self):
+        handler = make_handler_mock()
+        handler.find_documents.side_effect = make_api_exception(404)
+        client = make_execution_client(handler, permissions=frozenset({"read"}))
+        with self.assertRaises(DataAccessQueryError):
+            client.find(view={"design": "ddoc", "view": "missing"})
+
+    def test_find_requires_selector_or_view(self):
+        handler = make_handler_mock()
+        client = make_execution_client(handler, permissions=frozenset({"read"}))
+        with self.assertRaises(ValueError):
+            client.find()
+        handler.find_documents.assert_not_called()
+
+    def test_require_one_view_only_not_found_mentions_view(self):
+        handler = make_handler_mock(find_result=[])
+        client = make_execution_client(handler, permissions=frozenset({"read"}))
+        with self.assertRaises(DataAccessNotFoundError) as ctx:
+            client.require_one(view={"design": "ddoc", "view": "v", "key": "k"})
+        self.assertIn("view", str(ctx.exception))
+        self.assertNotIn("selector", str(ctx.exception))
 
     def test_require_raises_not_found_when_absent(self):
         handler = make_handler_mock(get_result=None)
