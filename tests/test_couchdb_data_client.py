@@ -111,7 +111,11 @@ class TestCouchDBPlanningClient(unittest.IsolatedAsyncioTestCase):
         client = make_planning_client(handler, options={"max_limit": 10})
         await client.find({"type": "run"}, limit=100)
         handler.find_documents.assert_called_once_with(
-            {"type": "run"}, limit=10, view=None, view_key=None
+            {"type": "run"},
+            limit=10,
+            view=None,
+            view_key=None,
+            max_page_size=10,
         )
 
     async def test_find_uses_max_limit_when_no_limit_given(self):
@@ -119,7 +123,11 @@ class TestCouchDBPlanningClient(unittest.IsolatedAsyncioTestCase):
         client = make_planning_client(handler, options={"max_limit": 5})
         await client.find({"type": "run"})
         handler.find_documents.assert_called_once_with(
-            {"type": "run"}, limit=5, view=None, view_key=None
+            {"type": "run"},
+            limit=5,
+            view=None,
+            view_key=None,
+            max_page_size=5,
         )
 
     async def test_find_passes_view_through(self):
@@ -130,7 +138,11 @@ class TestCouchDBPlanningClient(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result, [{"_id": "a"}])
         handler.find_documents.assert_called_once_with(
-            {"type": "run"}, limit=5, view=("ddoc", "by_type"), view_key="run"
+            {"type": "run"},
+            limit=5,
+            view=("ddoc", "by_type"),
+            view_key="run",
+            max_page_size=5,
         )
 
     async def test_find_one_and_require_one_pass_view_through(self):
@@ -140,7 +152,11 @@ class TestCouchDBPlanningClient(unittest.IsolatedAsyncioTestCase):
             {"type": "run"}, view={"design": "ddoc", "view": "by_type", "key": "run"}
         )
         handler.find_documents.assert_called_once_with(
-            {"type": "run"}, limit=1, view=("ddoc", "by_type"), view_key="run"
+            {"type": "run"},
+            limit=1,
+            view=("ddoc", "by_type"),
+            view_key="run",
+            max_page_size=200,
         )
 
     async def test_fetch_by_field_uses_value_as_view_key(self):
@@ -154,6 +170,7 @@ class TestCouchDBPlanningClient(unittest.IsolatedAsyncioTestCase):
             limit=5,
             view=("ddoc", "by_type"),
             view_key="run",
+            max_page_size=5,
         )
 
     async def test_require_raises_not_found(self):
@@ -217,7 +234,11 @@ class TestCouchDBExecutionClientReads(unittest.TestCase):
         )
         client.find({"status": "new"}, limit=100)
         handler.find_documents.assert_called_once_with(
-            {"status": "new"}, limit=5, view=None, view_key=None
+            {"status": "new"},
+            limit=5,
+            view=None,
+            view_key=None,
+            max_page_size=5,
         )
 
     def test_find_passes_view_through(self):
@@ -231,7 +252,11 @@ class TestCouchDBExecutionClientReads(unittest.TestCase):
         )
         self.assertEqual(result, [{"_id": "a"}])
         handler.find_documents.assert_called_once_with(
-            {"status": "new"}, limit=5, view=("ddoc", "by_status"), view_key="new"
+            {"status": "new"},
+            limit=5,
+            view=("ddoc", "by_status"),
+            view_key="new",
+            max_page_size=5,
         )
 
     def test_require_one_passes_view_through(self):
@@ -242,7 +267,11 @@ class TestCouchDBExecutionClientReads(unittest.TestCase):
             view={"design": "ddoc", "view": "by_status", "key": "new"},
         )
         handler.find_documents.assert_called_once_with(
-            {"status": "new"}, limit=1, view=("ddoc", "by_status"), view_key="new"
+            {"status": "new"},
+            limit=1,
+            view=("ddoc", "by_status"),
+            view_key="new",
+            max_page_size=200,
         )
 
     def test_fetch_by_field_uses_value_as_view_key(self):
@@ -258,6 +287,7 @@ class TestCouchDBExecutionClientReads(unittest.TestCase):
             limit=5,
             view=("ddoc", "by_status"),
             view_key="new",
+            max_page_size=5,
         )
 
     def test_find_without_view_key_reads_all_rows(self):
@@ -267,7 +297,11 @@ class TestCouchDBExecutionClientReads(unittest.TestCase):
         )
         client.find({"status": "new"}, view={"design": "ddoc", "view": "by_status"})
         handler.find_documents.assert_called_once_with(
-            {"status": "new"}, limit=5, view=("ddoc", "by_status"), view_key=None
+            {"status": "new"},
+            limit=5,
+            view=("ddoc", "by_status"),
+            view_key=None,
+            max_page_size=5,
         )
 
     def test_find_rejects_malformed_view(self):
@@ -299,7 +333,11 @@ class TestCouchDBExecutionClientReads(unittest.TestCase):
         result = client.find(view={"design": "ddoc", "view": "by_status", "key": "new"})
         self.assertEqual(result, [{"_id": "a"}])
         handler.find_documents.assert_called_once_with(
-            None, limit=5, view=("ddoc", "by_status"), view_key="new"
+            None,
+            limit=5,
+            view=("ddoc", "by_status"),
+            view_key="new",
+            max_page_size=5,
         )
 
     def test_find_view_only_missing_view_raises_query_error(self):

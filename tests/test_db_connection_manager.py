@@ -481,6 +481,144 @@ class TestCouchDBHandler(unittest.TestCase):
         )
         mock_client.post_find.assert_not_called()
 
+    @staticmethod
+    def _paged_view(rows):
+        """Fake post_view that applies skip/limit to ``rows`` like CouchDB."""
+
+        def post_view(**kwargs):
+            skip = kwargs.get("skip", 0)
+            limit = kwargs.get("limit", len(rows))
+            response = MagicMock()
+            response.get_result.return_value = {"rows": rows[skip : skip + limit]}
+            return response
+
+        return post_view
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_limit_1_skips_leading_null_doc(
+        self, mock_create_client
+    ):
+        """limit=1 with a null first row still returns the next valid doc."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.side_effect = self._paged_view(
+            [
+                {"id": "A", "doc": None},
+                {"id": "B", "doc": {"_id": "B"}},
+                {"id": "C", "doc": {"_id": "C"}},
+            ]
+        )
+
+        docs = handler.find_documents(view=("ddoc", "v"), limit=1)
+
+        self.assertEqual(docs, [{"_id": "B"}])
+        self.assertEqual(mock_client.post_view.call_count, 2)
+        self.assertEqual(mock_client.post_view.call_args.kwargs["skip"], 1)
+        mock_client.post_find.assert_not_called()
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_duplicates_do_not_eat_limit(self, mock_create_client):
+        """Repeat emits of one doc don't reduce the number of docs returned."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.side_effect = self._paged_view(
+            [
+                {"id": "A", "doc": {"_id": "A"}},
+                {"id": "A", "doc": {"_id": "A"}},
+                {"id": "B", "doc": {"_id": "B"}},
+                {"id": "C", "doc": {"_id": "C"}},
+            ]
+        )
+
+        docs = handler.find_documents(view=("ddoc", "v"), limit=2)
+
+        self.assertEqual(docs, [{"_id": "A"}, {"_id": "B"}])
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_all_null_docs_terminates(self, mock_create_client):
+        """If every row is dropped, paging stops when the rows run out."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.side_effect = self._paged_view(
+            [{"id": i, "doc": None} for i in "ABC"]
+        )
+
+        docs = handler.find_documents(view=("ddoc", "v"), limit=1)
+
+        self.assertEqual(docs, [])
+        # Page sizes 1, 2, 4: the third page (skip=3) comes back short.
+        self.assertEqual(mock_client.post_view.call_count, 3)
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_page_doubles_up_to_max_page_size(
+        self, mock_create_client
+    ):
+        """After dropped rows the page size doubles, capped at max_page_size."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        rows = [{"id": f"n{i}", "doc": None} for i in range(50)]
+        rows.append({"id": "B", "doc": {"_id": "B"}})
+        mock_client.post_view.side_effect = self._paged_view(rows)
+
+        docs = handler.find_documents(view=("ddoc", "v"), limit=1, max_page_size=8)
+
+        self.assertEqual(docs, [{"_id": "B"}])
+        calls = [
+            (c.kwargs["limit"], c.kwargs.get("skip", 0))
+            for c in mock_client.post_view.call_args_list
+        ]
+        # (page size, skip): doubles 1 -> 8, then stays at the cap.
+        self.assertEqual(
+            calls,
+            [
+                (1, 0),
+                (2, 1),
+                (4, 3),
+                (8, 7),
+                (8, 15),
+                (8, 23),
+                (8, 31),
+                (8, 39),
+                (8, 47),
+            ],
+        )
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_max_page_size_never_below_limit(
+        self, mock_create_client
+    ):
+        """A max_page_size below limit doesn't shrink the page."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        rows = [{"id": "n", "doc": None}] * 5 + [
+            {"id": i, "doc": {"_id": i}} for i in "ABCDE"
+        ]
+        mock_client.post_view.side_effect = self._paged_view(rows)
+
+        docs = handler.find_documents(view=("ddoc", "v"), limit=5, max_page_size=2)
+
+        self.assertEqual([d["_id"] for d in docs], list("ABCDE"))
+        self.assertTrue(
+            all(c.kwargs["limit"] == 5 for c in mock_client.post_view.call_args_list)
+        )
+
+    @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
+    @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
+    def test_find_documents_view_single_request_when_nothing_dropped(
+        self, mock_create_client
+    ):
+        """A full page of valid docs needs no follow-up request."""
+        handler, mock_client = self._make_view_handler(mock_create_client)
+        mock_client.post_view.side_effect = self._paged_view(
+            [{"id": i, "doc": {"_id": i}} for i in "ABC"]
+        )
+
+        docs = handler.find_documents(view=("ddoc", "v"), limit=2)
+
+        self.assertEqual(docs, [{"_id": "A"}, {"_id": "B"}])
+        mock_client.post_view.assert_called_once()
+        self.assertNotIn("skip", mock_client.post_view.call_args.kwargs)
+
     @patch.dict(os.environ, {"TEST_USER": "admin", "TEST_PASS": "secret"})
     @patch("yggdrasil.couchdb.connection.CouchDBClientFactory.create_client")
     def test_find_documents_view_no_match_does_not_fall_back(self, mock_create_client):

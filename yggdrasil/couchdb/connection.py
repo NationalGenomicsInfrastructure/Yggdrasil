@@ -29,6 +29,11 @@ from yggdrasil.logging_utils import custom_logger
 logger = custom_logger(__name__)
 
 
+# Default cap on how large view pages grow when rows are dropped; matches the
+# data-access default max_limit.
+_DEFAULT_MAX_VIEW_PAGE_SIZE = 200
+
+
 class _ViewNotFoundError(Exception):
     """Internal: the requested design document or view does not exist."""
 
@@ -325,6 +330,7 @@ class CouchDBHandler:
         limit: int = 200,
         view: tuple[str, str] | None = None,
         view_key: Any = None,
+        max_page_size: int = _DEFAULT_MAX_VIEW_PAGE_SIZE,
     ) -> list[dict[str, Any]]:
         """
         Find documents in this database, via a view if available, else Mango.
@@ -352,6 +358,9 @@ class CouchDBHandler:
                   ``_design/`` prefix.
             view_key: Optional key to filter view rows. When None, all view
                       rows are returned (up to ``limit``).
+            max_page_size: Upper bound on the view page size when pages grow
+                      after dropped rows (see _find_documents_via_view). Never
+                      below ``limit``. Ignored for Mango queries.
 
         Returns:
             List of matching documents. Empty list if no matches.
@@ -370,7 +379,11 @@ class CouchDBHandler:
         try:
             # View exists -> its result is authoritative, even if empty.
             return self._find_documents_via_view(
-                view, key=view_key, fields=fields, limit=limit
+                view,
+                key=view_key,
+                fields=fields,
+                limit=limit,
+                max_page_size=max_page_size,
             )
         except _ViewNotFoundError as e:
             ddoc, view_name = view
@@ -398,10 +411,24 @@ class CouchDBHandler:
         key: Any,
         fields: list[str] | None,
         limit: int,
+        max_page_size: int,
     ) -> list[dict[str, Any]]:
         """Query a view for documents.
 
         Returns an empty list when the view exists but no rows match.
+
+        CouchDB applies ``limit`` to view *rows*, but rows can be dropped here:
+        rows whose included doc is null (e.g. a linked ``{"_id": ...}`` value
+        pointing at a missing doc) and repeat emits of the same doc. So a page
+        of ``limit`` rows can yield fewer than ``limit`` docs even though more
+        matches exist. When that happens, the next page is fetched with
+        ``skip`` until ``limit`` docs are collected or the rows run out.
+
+        The first page is ``limit`` rows, so the common case (no dropped rows)
+        is a single request reading no extra docs. Each follow-up page doubles
+        in size, capped at ``max(limit, max_page_size)``, so a long run of
+        dropped rows costs a logarithmic number of requests rather than one
+        per row.
 
         Raises:
             _ViewNotFoundError: The view or its design document does not exist
@@ -409,31 +436,47 @@ class CouchDBHandler:
             ApiException: Any other backend failure, propagated as-is.
         """
         ddoc, view_name = view
-        try:
-            result = self.query_view(
-                ddoc, view_name, key=key, limit=limit, include_docs=True
-            )
-        except ApiException as e:
-            if e.status_code == 404:
-                raise _ViewNotFoundError(e) from e
-            raise
-
         docs: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for row in result.get("rows") or []:
-            doc = row.get("doc") if isinstance(row, dict) else None
-            if not isinstance(doc, dict):
-                continue  # deleted/missing doc
-            doc_id = doc.get("_id")
-            # A view may emit the same doc multiple times; return it once.
-            if doc_id is not None:
-                if doc_id in seen_ids:
-                    continue
-                seen_ids.add(doc_id)
-            if fields:
-                doc = {f: doc[f] for f in fields if f in doc}
-            docs.append(doc)
-        return docs
+        skip = 0
+        page_size = limit
+        page_cap = max(limit, max_page_size)
+        while len(docs) < limit:
+            try:
+                result = self.query_view(
+                    ddoc,
+                    view_name,
+                    key=key,
+                    limit=page_size,
+                    skip=skip,
+                    include_docs=True,
+                )
+            except ApiException as e:
+                if e.status_code == 404:
+                    raise _ViewNotFoundError(e) from e
+                raise
+
+            rows = result.get("rows") or []
+            for row in rows:
+                doc = row.get("doc") if isinstance(row, dict) else None
+                if not isinstance(doc, dict):
+                    continue  # linked doc missing/deleted
+                doc_id = doc.get("_id")
+                # A view may emit the same doc multiple times; return it once.
+                if doc_id is not None:
+                    if doc_id in seen_ids:
+                        continue
+                    seen_ids.add(doc_id)
+                if fields:
+                    doc = {f: doc[f] for f in fields if f in doc}
+                docs.append(doc)
+
+            if len(rows) < page_size:
+                break  # last page: no more rows in the view
+            skip += len(rows)
+            # Rows were dropped; read further ahead on the next page.
+            page_size = min(page_size * 2, page_cap)
+        return docs[:limit]
 
     def _find_documents_mango(
         self,
@@ -531,6 +574,7 @@ class CouchDBHandler:
         *,
         key: Any = None,
         limit: int | None = None,
+        skip: int | None = None,
         include_docs: bool = False,
         reduce: bool = False,
         stable: bool = False,
@@ -547,6 +591,8 @@ class CouchDBHandler:
                  to query for documents with a null key; that case is not
                  supported by this method.
             limit: Maximum number of rows to return. Omitted when None.
+            skip: Number of rows to skip before returning results. Omitted
+                  when None or 0.
             include_docs: If True, include full document bodies in each row.
                           Defaults to False. Set to True when the caller needs
                           ``_id`` and ``_rev`` without a separate fetch.
@@ -578,6 +624,8 @@ class CouchDBHandler:
             kwargs["key"] = key
         if limit is not None:
             kwargs["limit"] = limit
+        if skip:
+            kwargs["skip"] = skip
         try:
             response = self.server.post_view(**kwargs)
             result = response.get_result()

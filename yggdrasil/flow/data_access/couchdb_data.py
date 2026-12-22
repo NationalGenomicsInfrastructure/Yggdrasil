@@ -156,7 +156,11 @@ class _CouchDBSyncOps:
         )
         try:
             return self._handler.find_documents(
-                selector, limit=effective_limit, view=view_ref, view_key=view_key
+                selector,
+                limit=effective_limit,
+                view=view_ref,
+                view_key=view_key,
+                max_page_size=self._max_limit,
             )
         except _QUERY_EXCEPTIONS as exc:
             raise DataAccessQueryError(f"Query failed: {exc}") from exc
