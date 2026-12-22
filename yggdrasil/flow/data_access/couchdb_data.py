@@ -50,6 +50,61 @@ _WRITE_EXCEPTIONS = (ApiException, RequestException, ConnectionError, Urllib3HTT
 # ---------------------------------------------------------------------------
 
 
+_READ_VIEW_KEYS = frozenset({"design", "view", "key"})
+
+
+def _parse_read_view(view: dict[str, Any]) -> tuple[tuple[str, str], Any]:
+    """Validate a read-path view dict and split it for the handler.
+
+    Same shape as the ``view`` dict accepted by ``save()``: required keys
+    "design" (without the ``_design/`` prefix) and "view"; optional "key".
+    A missing or None "key" reads all rows (up to the limit).
+
+    Returns:
+        ``((design, view_name), key)``.
+
+    Raises:
+        ValueError: Required keys missing, or unknown keys present.
+    """
+    missing = {"design", "view"} - view.keys()
+    if missing:
+        raise ValueError(
+            f"view dict is missing required keys: {sorted(missing)!r}. "
+            "Expected 'design' and 'view' keys, and optionally 'key'."
+        )
+    unknown = view.keys() - _READ_VIEW_KEYS
+    if unknown:
+        raise ValueError(
+            f"view dict has unsupported keys for reads: {sorted(unknown)!r}. "
+            "Allowed keys: 'design', 'view', 'key'."
+        )
+    return (view["design"], view["view"]), view.get("key")
+
+
+def _no_match_message(
+    selector: dict[str, Any] | None, view: dict[str, Any] | None
+) -> str:
+    """Describe the query in require_one()'s not-found error."""
+    parts = []
+    if view is not None:
+        parts.append(f"view {view!r}")
+    if selector is not None:
+        parts.append(f"selector {selector!r}")
+    return "No document matched " + " or ".join(parts)
+
+
+def _view_for_field(view: dict[str, Any] | None, value: Any) -> dict[str, Any] | None:
+    """Build the view dict for fetch_by_field, using ``value`` as the key."""
+    if view is None:
+        return None
+    if "key" in view:
+        raise ValueError(
+            "fetch_by_field() uses 'value' as the view key; "
+            "do not pass 'key' in the view dict."
+        )
+    return {**view, "key": value}
+
+
 class _CouchDBSyncOps:
     """Internal synchronous CouchDB read helpers shared by both clients.
 
@@ -69,13 +124,44 @@ class _CouchDBSyncOps:
             raise DataAccessQueryError(f"Failed to fetch '{doc_id}': {exc}") from exc
 
     def _find_sync(
-        self, selector: dict[str, Any], *, limit: int | None = None
+        self,
+        selector: dict[str, Any] | None = None,
+        *,
+        limit: int | None = None,
+        view: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        """Find documents, via ``view`` if given and it exists, else Mango.
+
+        ``view`` is a dict with "design", "view" and optional "key" (the same
+        shape ``save()`` takes). At least one of ``selector`` and ``view`` is
+        required. See CouchDBHandler.find_documents for the semantics: only a
+        missing view falls back to ``selector``, and with no ``selector`` a
+        missing view is an error. An existing view with no matching rows
+        returns ``[]``.
+
+        Raises:
+            ValueError: Neither ``selector`` nor ``view`` given, or ``view`` is
+                malformed.
+            DataAccessQueryError: Backend failure, including a missing view
+                when no ``selector`` was given.
+        """
+        if selector is None and view is None:
+            raise ValueError("find requires a selector, a view, or both.")
+        view_ref: tuple[str, str] | None = None
+        view_key: Any = None
+        if view is not None:
+            view_ref, view_key = _parse_read_view(view)
         effective_limit = (
             min(limit, self._max_limit) if limit is not None else self._max_limit
         )
         try:
-            return self._handler.find_documents(selector, limit=effective_limit)
+            return self._handler.find_documents(
+                selector,
+                limit=effective_limit,
+                view=view_ref,
+                view_key=view_key,
+                max_page_size=self._max_limit,
+            )
         except _QUERY_EXCEPTIONS as exc:
             raise DataAccessQueryError(f"Query failed: {exc}") from exc
 
@@ -99,18 +185,41 @@ class CouchDBPlanningClient:
         return await asyncio.to_thread(self._ops._get_sync, doc_id)
 
     async def find(
-        self, selector: dict[str, Any], *, limit: int | None = None
+        self,
+        selector: dict[str, Any] | None = None,
+        *,
+        limit: int | None = None,
+        view: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._ops._find_sync, selector, limit=limit)
+        return await asyncio.to_thread(
+            self._ops._find_sync, selector, limit=limit, view=view
+        )
 
-    async def find_one(self, selector: dict[str, Any]) -> dict[str, Any] | None:
-        results = await self.find(selector, limit=1)
+    async def find_one(
+        self,
+        selector: dict[str, Any] | None = None,
+        *,
+        view: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        results = await self.find(selector, limit=1, view=view)
         return results[0] if results else None
 
     async def fetch_by_field(
-        self, field: str, value: Any, *, limit: int | None = None
+        self,
+        field: str,
+        value: Any,
+        *,
+        limit: int | None = None,
+        view: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        return await self.find({field: {"$eq": value}}, limit=limit)
+        """Find docs where ``field == value``.
+
+        ``view`` ("design", "view"; no "key") should be keyed on ``field``;
+        ``value`` is used as the view key.
+        """
+        return await self.find(
+            {field: {"$eq": value}}, limit=limit, view=_view_for_field(view, value)
+        )
 
     async def require(self, doc_id: str) -> dict[str, Any]:
         doc = await self.get(doc_id)
@@ -118,10 +227,15 @@ class CouchDBPlanningClient:
             raise DataAccessNotFoundError(f"Document '{doc_id}' not found")
         return doc
 
-    async def require_one(self, selector: dict[str, Any]) -> dict[str, Any]:
-        doc = await self.find_one(selector)
+    async def require_one(
+        self,
+        selector: dict[str, Any] | None = None,
+        *,
+        view: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        doc = await self.find_one(selector, view=view)
         if doc is None:
-            raise DataAccessNotFoundError(f"No document matched selector {selector!r}")
+            raise DataAccessNotFoundError(_no_match_message(selector, view))
         return doc
 
     # put() is intentionally absent. Planning phase is read-only by design.
@@ -621,19 +735,40 @@ class CouchDBExecutionClient:
         return self._ops._get_sync(doc_id)
 
     def find(
-        self, selector: dict[str, Any], *, limit: int | None = None
+        self,
+        selector: dict[str, Any] | None = None,
+        *,
+        limit: int | None = None,
+        view: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self._check_read_permission()
-        return self._ops._find_sync(selector, limit=limit)
+        return self._ops._find_sync(selector, limit=limit, view=view)
 
-    def find_one(self, selector: dict[str, Any]) -> dict[str, Any] | None:
-        results = self.find(selector, limit=1)
+    def find_one(
+        self,
+        selector: dict[str, Any] | None = None,
+        *,
+        view: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        results = self.find(selector, limit=1, view=view)
         return results[0] if results else None
 
     def fetch_by_field(
-        self, field: str, value: Any, *, limit: int | None = None
+        self,
+        field: str,
+        value: Any,
+        *,
+        limit: int | None = None,
+        view: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        return self.find({field: {"$eq": value}}, limit=limit)
+        """Find docs where ``field == value``.
+
+        ``view`` ("design", "view"; no "key") should be keyed on ``field``;
+        ``value`` is used as the view key.
+        """
+        return self.find(
+            {field: {"$eq": value}}, limit=limit, view=_view_for_field(view, value)
+        )
 
     def require(self, doc_id: str) -> dict[str, Any]:
         doc = self.get(doc_id)
@@ -641,10 +776,15 @@ class CouchDBExecutionClient:
             raise DataAccessNotFoundError(f"Document '{doc_id}' not found")
         return doc
 
-    def require_one(self, selector: dict[str, Any]) -> dict[str, Any]:
-        doc = self.find_one(selector)
+    def require_one(
+        self,
+        selector: dict[str, Any] | None = None,
+        *,
+        view: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        doc = self.find_one(selector, view=view)
         if doc is None:
-            raise DataAccessNotFoundError(f"No document matched selector {selector!r}")
+            raise DataAccessNotFoundError(_no_match_message(selector, view))
         return doc
 
     # --- Write trace event emission ---
